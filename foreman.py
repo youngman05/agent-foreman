@@ -91,6 +91,9 @@ IGNORED_DIRS: frozenset[str] = frozenset(
     }
 )
 
+# Lead-agent memory files (PWF): auto-exempted from dirty-tree block & protected from worker writes by default
+PROTECTED_MEMORY_FILES: tuple[str, ...] = ("task_plan.md", "progress.md", "findings.md")
+
 
 class ForemanError(Exception):
     def __init__(self, message: str, code: int = 1) -> None:
@@ -615,19 +618,29 @@ def check_file_boundaries(
 
 
 def collect_workspace_diff(folder: str, changes: dict[str, list[str]], before_snap: dict[str, Any]) -> tuple[str, Optional[str]]:
-    """Collect accurate unified diff for modified, deleted, and newly created files."""
+    """Collect accurate unified diff strictly for files touched by the worker during this task."""
+    if not changes["all"]:
+        return "", None
     root = os.path.realpath(folder)
     chunks: list[str] = []
     if before_snap.get("is_git"):
         git_cmd = ["git", "--no-optional-locks", "-C", root, "-c", "core.quotePath=false"]
         base_ref = before_snap.get("head") or "HEAD"
-        proc = subprocess.run(git_cmd + ["diff", base_ref], capture_output=True, text=True, encoding="utf-8", errors="replace")
-        if proc.returncode == 0 and proc.stdout.strip():
-            chunks.append(proc.stdout.rstrip())
-        # Append newly created untracked files via pure Python unified diff (100% cross-platform)
         ls_proc = subprocess.run(git_cmd + ["ls-files", "--others", "--exclude-standard", "-z"], capture_output=True, text=True, encoding="utf-8", errors="replace")
-        untracked = [normalize_rel_path(p) for p in ls_proc.stdout.split("\0") if p] if ls_proc.returncode == 0 else changes["created"]
-        for rel in untracked:
+        untracked_set = {normalize_rel_path(p) for p in ls_proc.stdout.split("\0") if p} if ls_proc.returncode == 0 else set(changes["created"])
+        tracked_touched = [p for p in changes["all"] if p not in untracked_set]
+        if tracked_touched:
+            proc = subprocess.run(
+                git_cmd + ["diff", base_ref, "--", *tracked_touched],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                chunks.append(proc.stdout.rstrip())
+        # Append newly created untracked files touched by this task via pure Python unified diff
+        for rel in sorted(untracked_set):
             if rel not in changes["all"] and rel not in changes["created"]:
                 continue
             full = os.path.join(root, rel)
@@ -775,7 +788,7 @@ def check_spec_completeness(spec_text: str) -> list[str]:
 def build_scout_prompt(work_dir: str, query: str) -> str:
     return (
         "[角色与硬性边界] 你是只读代码斥候（Scout）。你的任务是替总控架构师快速摸清代码库事实，节省总控上下文。\n"
-        "严禁修改、新建或删除任何文件；严禁提交 Git；严禁继续向下转派任务。\n\n"
+        "严禁修改、新建或删除任何文件；忽略全局 PWF 记忆加载规则（禁止加载 planning-with-files 或触碰 task_plan.md / progress.md / findings.md）；严禁提交 Git；严禁继续向下转派任务。\n\n"
         f"工作目录：{work_dir}\n\n"
         f"探路目标：\n{query.strip()}\n\n"
         "[极简输出格式（总字数严格控制在 800 字以内，不要粘贴大段源码）]\n"
@@ -795,6 +808,7 @@ def build_dispatch_prompt(
     rules = [
         "[角色与硬性边界] 你是严格按工程契约施工的执行工兵（Worker）。",
         "只做任务契约（Spec）要求的事，禁止顺手重构无关代码，禁止 git commit / push，禁止向下转派。",
+        "忽略全局 PWF 记忆规则：不要加载 planning-with-files，严禁读取或修改项目根目录的 task_plan.md / progress.md / findings.md（记忆文档由总控独家维护）。",
     ]
     if allow_files:
         rules.append(f"允许修改/新建的文件白名单：{', '.join(allow_files)}（触碰任何其他文件将被审计台判定为违规越界！）")
@@ -2357,6 +2371,10 @@ def cmd_dispatch(args: list[str]) -> None:
     parsed_meta = extract_spec_metadata(spec_text)
     allow_files = _split_file_list(opts["allow"]) if "allow" in opts else parsed_meta["allow_files"]
     forbid_files = _split_file_list(opts["forbid"]) if "forbid" in opts else parsed_meta["forbid_files"]
+    # Automatically protect PWF memory files unless explicitly listed in allow_files
+    for mem_file in PROTECTED_MEMORY_FILES:
+        if not (allow_files and match_path_patterns(mem_file, allow_files)) and mem_file not in forbid_files:
+            forbid_files.append(mem_file)
     verify_cmd = opts["verify"] if "verify" in opts else parsed_meta["verify_cmd"]
     context_files = _split_file_list(opts.get("context", ""))
     max_revise = int(opts.get("max_revise") or 2)
@@ -2383,9 +2401,12 @@ def cmd_dispatch(args: list[str]) -> None:
     else:
         work_dir = origin_dir
         pre_check = take_workspace_snapshot(work_dir)
-        if pre_check["is_git"] and pre_check["dirty_git"] and "allow_dirty" not in switched:
+        non_memory_dirty = [
+            p for p in pre_check["dirty_git"] if os.path.basename(p).lower() not in PROTECTED_MEMORY_FILES
+        ]
+        if pre_check["is_git"] and non_memory_dirty and "allow_dirty" not in switched:
             raise ForemanError(
-                f"目标目录存在未提交改动 ({len(pre_check['dirty_git'])} 个文件: {', '.join(pre_check['dirty_git'][:5])})。\n"
+                f"目标目录存在未提交的业务文件改动 ({len(non_memory_dirty)} 个文件: {', '.join(non_memory_dirty[:5])})。\n"
                 "建议加上 `--worktree` 在独立沙箱中派单（最安全），或确认无冲突后加 `--allow-dirty` 在当前目录直接施工。",
                 1,
             )

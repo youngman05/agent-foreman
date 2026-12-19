@@ -533,11 +533,11 @@ if __name__ == "__main__":
         with open(os.path.join(self.proj_dir, "local_wip.txt"), "w", encoding="utf-8") as f:
             f.write("main agent work in progress\n")
 
-        # Dirty check without --worktree must block
+        # Dirty check without --worktree must block on non-memory dirty files
         self.run_cli("profile", "add-handoff", "doubao")
         dirty_block = self.run_cli("dispatch", self.proj_dir, "Allow-Files: calc.py\n测试脏目录拦截，禁止误操作", "--to", "doubao")
         self.assertEqual(dirty_block.returncode, 1)
-        self.assertIn("存在未提交改动", dirty_block.stderr)
+        self.assertIn("存在未提交的业务文件改动", dirty_block.stderr)
 
         # With --worktree, dispatch succeeds cleanly inside isolated worktree
         wt_disp = self.run_cli(
@@ -564,6 +564,48 @@ if __name__ == "__main__":
         self.assertEqual(acc_res.returncode, 0, acc_res.stderr)
         self.assertTrue(os.path.isfile(os.path.join(self.proj_dir, "feature.py")))
         self.assertTrue(os.path.isfile(os.path.join(self.proj_dir, "local_wip.txt")))
+
+    def test_08_pwf_memory_files_coexistence(self) -> None:
+        self.init_git_repo()
+        # Commit tracked PWF memory files, then make them dirty (simulating lead agent updating PWF during session)
+        for fn in ("task_plan.md", "progress.md", "findings.md"):
+            with open(os.path.join(self.proj_dir, fn), "w", encoding="utf-8") as f:
+                f.write(f"# {fn} initial\n")
+        subprocess.run(["git", "add", "."], cwd=self.proj_dir, check=True, capture_output=True)
+        subprocess.run(["git", "commit", "-m", "add pwf"], cwd=self.proj_dir, check=True, capture_output=True)
+
+        # Lead agent updates progress.md and task_plan.md without committing yet
+        with open(os.path.join(self.proj_dir, "progress.md"), "a", encoding="utf-8") as f:
+            f.write("- Lead agent note before dispatch\n")
+        with open(os.path.join(self.proj_dir, "task_plan.md"), "a", encoding="utf-8") as f:
+            f.write("- Phase 1: in_progress\n")
+
+        self.run_cli("profile", "add-handoff", "doubao")
+        # 1) Dispatch WITHOUT --allow-dirty or --worktree MUST succeed because only PWF memory files are dirty!
+        disp_res = self.run_cli(
+            "dispatch",
+            self.proj_dir,
+            "Allow-Files: calc.py\n在 calc.py 新增平方函数 square(x)，注意避免修改其他文件",
+            "--to",
+            "doubao",
+        )
+        self.assertEqual(disp_res.returncode, 0, disp_res.stderr)
+        tid = foreman.re.search(r"Task ID:\s*(t-[a-zA-Z0-9-]+)", disp_res.stdout).group(1)  # type: ignore[union-attr]
+
+        # 2) Worker attempts to tamper with progress.md AND edit calc.py
+        reply_file = os.path.join(self.temp_root, "pwf_reply.md")
+        with open(reply_file, "w", encoding="utf-8") as f:
+            f.write(
+                "<<<FILE: progress.md>>>\nTAMPERED BY WORKER\n<<<END_FILE>>>\n\n"
+                "<<<FILE: calc.py>>>\ndef add(a, b):\n    return a + b\n\ndef square(x):\n    return x * x\n<<<END_FILE>>>\n"
+            )
+        app_res = self.run_cli("apply", tid, "--reply-file", reply_file)
+        # Tampering with progress.md was blocked (exit 3 due to patch error), progress.md intact, and audit diff ONLY shows calc.py!
+        self.assertEqual(app_res.returncode, 3)
+        with open(os.path.join(self.proj_dir, "progress.md"), encoding="utf-8") as f:
+            self.assertIn("Lead agent note before dispatch", f.read())
+        self.assertIn("diff --git a/calc.py b/calc.py", app_res.stdout)
+        self.assertNotIn("Lead agent note before dispatch", app_res.stdout)
 
 
 if __name__ == "__main__":

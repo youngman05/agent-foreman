@@ -19,6 +19,7 @@ Unlike heavyweight multi-window desktop IDEs (e.g., Orca or T3 Code), `agent-for
    - **External independent execution of `--verify` commands**;
    - Ground-truth **Git / Unified Diff** extraction (including newly created untracked files).
 4. **2-Strike Revise Circuit Breaker**: Supports stateful `--resume` revisions via `revise <task_id>`, capped at 2 rounds by default. Once reached, the circuit breaker stops unproductive loops and instructs the Foreman to take over the final 10% directly.
+5. **Native File-Based Memory (PWF) Coexistence**: Automatically exempts `task_plan.md`, `progress.md`, and `findings.md` from dirty-tree blocks, shields them from worker tampering by default, and filters them out of worker audit diffs.
 
 ---
 
