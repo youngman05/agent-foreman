@@ -988,8 +988,18 @@ if __name__ == "__main__":
         phases = foreman.parse_task_plan_phases(pwf_doc)
         self.assertEqual(len(phases), 3)
         self.assertEqual([p["status"] for p in phases], ["complete", "in_progress", "pending"])
-        reopened = foreman._reopen_phase_in_plan(pwf_doc, 1)
+        reopened = foreman._reopen_phase_in_plan(pwf_doc, "Phase 1: Discovery")
         self.assertEqual(foreman.parse_task_plan_phases(reopened)[0]["status"], "in_progress")
+
+        with_history = (
+            "# Plan\n## 历史阶段记录\n### Phase 2: Old WIP\n- **Status:** in_progress\n"
+            "## 长期实施任务\n### Phase 7: New Done\n- Status: completed\n### Phase 8: Active\n- Status: in_progress\n"
+        )
+        active = foreman.parse_task_plan_phases(with_history)
+        self.assertEqual([p["label_num"] for p in active], [7, 8])
+        self.assertEqual([p["status"] for p in active], ["complete", "in_progress"])
+        only_8 = foreman.parse_task_plan_phases(with_history, from_phase=8)
+        self.assertEqual([p["label_num"] for p in only_8], [8])
 
     def test_15_cruise_multi_phase_fresh_sessions_and_circuit_breaker(self) -> None:
         self.init_git_repo()

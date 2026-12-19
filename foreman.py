@@ -3335,18 +3335,35 @@ def _normalize_phase_status(token: str) -> Optional[str]:
     return None
 
 
-def parse_task_plan_phases(plan_text: str) -> list[dict[str, Any]]:
-    """Parse PWF `task_plan.md` phases (`### Phase N: ...` + `- **Status:** pending|in_progress|complete`)."""
+ARCHIVE_HEADING_RE = re.compile(r"(?:历史|归档|archive|historical|legacy)", re.I)
+
+
+def parse_task_plan_phases(plan_text: str, *, from_phase: Optional[int] = None) -> list[dict[str, Any]]:
+    """Parse PWF `task_plan.md` phases (`### Phase N: ...` + `- **Status:** pending|in_progress|complete`).
+    Automatically skips phases nested under historical/archive parent sections (e.g. `## 历史阶段记录`)."""
     cleaned = re.sub(r"<!--.*?-->", "", plan_text, flags=re.S)
     matches = list(PHASE_HEADING_RE.finditer(cleaned))
     if not matches:
         return []
-    any_heading_re = re.compile(r"^(#{1,4})\s+\S", re.M)
+    any_heading_re = re.compile(r"^(#{1,4})\s+([^\r\n]+)", re.M)
     all_headings = list(any_heading_re.finditer(cleaned))
     phases: list[dict[str, Any]] = []
-    for idx, m in enumerate(matches):
+    for m in matches:
         level = len(m.group(1))
         header_title = m.group(2).strip()
+        # Check if nested under a historical/archive parent heading (e.g. `## 历史阶段记录`)
+        parent_title = ""
+        for hm in all_headings:
+            if hm.start() >= m.start():
+                break
+            if len(hm.group(1)) < level:
+                parent_title = hm.group(2).strip()
+        if parent_title and ARCHIVE_HEADING_RE.search(parent_title):
+            continue
+        m_num = re.match(r"^(?:Phase|阶段)\s*(\d+)", header_title, re.I)
+        label_num = int(m_num.group(1)) if m_num else (len(phases) + 1)
+        if from_phase is not None and label_num < from_phase:
+            continue
         body_start = m.end()
         body_end = len(cleaned)
         for hm in all_headings:
@@ -3373,7 +3390,8 @@ def parse_task_plan_phases(plan_text: str) -> list[dict[str, Any]]:
                 status = "in_progress"
         phases.append(
             {
-                "num": idx + 1,
+                "num": len(phases) + 1,
+                "label_num": label_num,
                 "header": header_title,
                 "status": status or "pending",
                 "body": body,
@@ -3471,7 +3489,7 @@ def build_cruise_phase_prompt(
         "2. 严格锁定本阶段范围：**本轮会话只允许完成当前这 1 个 Phase**，严禁跨阶段提前施工后续 Phase。\n"
         "3. 主从分工与静默等待：\n"
         "   - ≤30 行、≤2 个文件的极小改动可由你直接修改并跑测试；\n"
-        f"   - 其余编码与单测任务必须写明包含 `Allow-Files` / `Forbid-Files` / `Verify-Cmd` 的高密度 Spec 到 `{specs_dir}`，调用 `dispatch . <spec文件> --me {lead_name} --async` 后台派给便宜工兵，再用 `wait <task_id>` 静默阻塞收卷（禁止轮询日志）。\n"
+        f"   - 其余编码与单测任务必须写明包含 `Allow-Files` / `Forbid-Files` / `Verify-Cmd` 的高密度 Spec 到 `{specs_dir}`，调用 `dispatch . <spec文件> --me {lead_name} --async`（若工作区已有未提交改动则加 `--worktree`，验收后运行 `worktree accept <id>`）后台派给便宜工兵，再用 `wait <task_id>` 静默阻塞收卷（禁止轮询日志）。\n"
         "   - 对工兵交卷报告执行零信任 Diff 审计；若有缺陷用 `revise <task_id> \"<指令>\" --async` + `wait` 打回（最多 2 次，超限由你亲自改完最后 10% 收尾）。\n"
         + (f"4. 阶段完成前请确保验证通过（全局参考验证命令: `{verify_cmd}`）。\n" if verify_cmd else "4. 阶段完成前请确保本阶段相关单元/集成测试真实跑通。\n")
         + f"5. **状态落盘交棒（必做）**：确认代码与测试全部通过后，增量更新 `{plan_rel}` 将 `{target_phase['header']}` 的 `**Status:**` 改为 `complete`（若有下一阶段可标为 `in_progress`），并将关键发现与本阶段变更摘要分别追加到 `findings.md` 和 `progress.md`，最后输出 `[PHASE COMPLETE]` 立即结束会话。\n"
@@ -3497,21 +3515,22 @@ def build_cruise_final_fix_prompt(
     )
 
 
-def _reopen_phase_in_plan(plan_text: str, phase_num: int) -> str:
-    matches = list(PHASE_HEADING_RE.finditer(plan_text))
-    if phase_num < 1 or phase_num > len(matches):
-        return plan_text
-    start = matches[phase_num - 1].end()
-    end = matches[phase_num].start() if phase_num < len(matches) else len(plan_text)
-    segment = plan_text[start:end]
-    new_seg = re.sub(
-        r"(\*\*(?:Status|状态)\s*[:：]?\*\*\s*[:：]?\s*`?)(?:complete|completed|done|已完成)(`?)",
-        r"\1in_progress\2",
-        segment,
-        count=1,
-        flags=re.I,
-    )
-    return plan_text[:start] + new_seg + plan_text[end:]
+def _reopen_phase_in_plan(plan_text: str, phase_header: str) -> str:
+    for m in PHASE_HEADING_RE.finditer(plan_text):
+        if m.group(2).strip() == phase_header:
+            start = m.end()
+            nxt = PHASE_HEADING_RE.search(plan_text, start)
+            end = nxt.start() if nxt else len(plan_text)
+            segment = plan_text[start:end]
+            new_seg = re.sub(
+                r"((?:\*\*(?:Status|状态)\s*[:：]?\*\*|(?:Status|状态))\s*[:：]?\s*`?)(?:complete|completed|done|已完成)(`?)",
+                r"\1in_progress\2",
+                segment,
+                count=1,
+                flags=re.I,
+            )
+            return plan_text[:start] + new_seg + plan_text[end:]
+    return plan_text
 
 
 def cmd_cruise(args: list[str]) -> None:
@@ -3529,6 +3548,7 @@ def cmd_cruise(args: list[str]) -> None:
         "--max-phases",
         "--max-retries",
         "--phase-timeout",
+        "--from-phase",
         "--task-id",
     )
     if len(args) not in (1, 2) or not os.path.isdir(args[0]):
@@ -3545,6 +3565,7 @@ def cmd_cruise(args: list[str]) -> None:
     max_phases = max(1, int(opts.get("max_phases") or 30))
     max_retries = max(0, int(opts.get("max_retries") or 2))
     phase_timeout = float(opts["phase_timeout"]) if "phase_timeout" in opts else 45.0
+    from_phase = int(opts["from_phase"]) if "from_phase" in opts else None
 
     cfg = load_config()
     lead_name, lead_profile = select_lead_foreman(cfg, opts.get("lead"))
@@ -3561,7 +3582,7 @@ def cmd_cruise(args: list[str]) -> None:
     need_bootstrap = not os.path.isfile(plan_full)
     if not need_bootstrap:
         with open(plan_full, encoding="utf-8") as pf:
-            if not parse_task_plan_phases(pf.read()):
+            if not parse_task_plan_phases(pf.read(), from_phase=from_phase):
                 need_bootstrap = True
     if need_bootstrap and not goal_text:
         raise ForemanError(
@@ -3622,7 +3643,7 @@ def cmd_cruise(args: list[str]) -> None:
         if not os.path.isfile(plan_full):
             raise ForemanError(f"总控 `{lead_name}` 未按要求生成 `{plan_rel_norm}`，巡航中止。", 3)
         with open(plan_full, encoding="utf-8") as pf:
-            if not parse_task_plan_phases(pf.read()):
+            if not parse_task_plan_phases(pf.read(), from_phase=from_phase):
                 raise ForemanError(f"`{plan_rel_norm}` 中未解析到任何 `### Phase N:` 阶段标题，巡航中止。", 3)
         if "no_commit" not in switched:
             if sha := _git_auto_commit_phase(work_dir, f"chore(cruise): initialize {plan_rel_norm}"):
@@ -3634,7 +3655,7 @@ def cmd_cruise(args: list[str]) -> None:
 
     while rounds_ran < max_phases:
         with open(plan_full, encoding="utf-8") as pf:
-            phases = parse_task_plan_phases(pf.read())
+            phases = parse_task_plan_phases(pf.read(), from_phase=from_phase)
         if not phases:
             raise ForemanError(f"`{plan_rel_norm}` 中的 Phase 章节在运行中被清空，巡航中止。", 3)
 
@@ -3701,7 +3722,7 @@ def cmd_cruise(args: list[str]) -> None:
         )
 
         with open(plan_full, encoding="utf-8") as pf:
-            after_phases = parse_task_plan_phases(pf.read())
+            after_phases = parse_task_plan_phases(pf.read(), from_phase=from_phase)
         updated_target = next((p for p in after_phases if p["num"] == pnum), None)
         if not updated_target or updated_target["status"] != "complete":
             last_notes[pnum] = (
@@ -3717,7 +3738,7 @@ def cmd_cruise(args: list[str]) -> None:
                 with open(plan_full, encoding="utf-8") as pf:
                     raw_plan = pf.read()
                 last_notes[pnum] = f"阶段外部独立验证 `{verify_cmd}` 失败:\n{v_each['summary']}"
-                repaired = _reopen_phase_in_plan(raw_plan, pnum)
+                repaired = _reopen_phase_in_plan(raw_plan, target["header"])
                 with open(plan_full, "w", encoding="utf-8") as pf:
                     pf.write(repaired)
                 continue
@@ -3728,7 +3749,7 @@ def cmd_cruise(args: list[str]) -> None:
                 info_log(f"[CRUISE {cruise_id}] 已完成并自动提交阶段检查点: {sha} - {target['header']}")
     else:
         with open(plan_full, encoding="utf-8") as pf:
-            rem = [p for p in parse_task_plan_phases(pf.read()) if p["status"] != "complete"]
+            rem = [p for p in parse_task_plan_phases(pf.read(), from_phase=from_phase) if p["status"] != "complete"]
         if rem:
             print(f"=== [FOREMAN CRUISE LIMIT REACHED] Cruise: {cruise_id} ===")
             print(f"已达到 `--max-phases {max_phases}` 轮次上限，尚有 {len(rem)} 个阶段未完成。")
@@ -3768,7 +3789,7 @@ def cmd_cruise(args: list[str]) -> None:
                     commits.append(f"{sha} (final-verify-fix)")
 
     with open(plan_full, encoding="utf-8") as pf:
-        final_phases = parse_task_plan_phases(pf.read())
+        final_phases = parse_task_plan_phases(pf.read(), from_phase=from_phase)
     done_cnt = sum(1 for p in final_phases if p["status"] == "complete")
     total_dur = round(time.time() - started_all, 1)
 
