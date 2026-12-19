@@ -237,15 +237,16 @@ def load_config(required: bool = True) -> dict[str, Any]:
             raise ForemanError(f"配置文件读取失败 ({path}): {err}", 1)
         if not isinstance(data, dict) or not isinstance(data.get("profiles"), dict):
             raise ForemanError(f"配置文件结构非法 ({path})，缺少 profiles 对象", 1)
-        data.setdefault("defaults", {"scout": "", "worker": "", "fallbacks": []})
+        data.setdefault("defaults", {"scout": "", "worker": "", "fallbacks": [], "consultant": ""})
         data["defaults"].setdefault("fallbacks", [])
+        data["defaults"].setdefault("consultant", "")
         return data
     if required:
         raise ForemanError(
             f"尚未初始化配置 ({path} 不存在)。请先运行 `python foreman.py init` 自动扫描本机工具或添加成员。",
             4,
         )
-    return {"defaults": {"scout": "", "worker": "", "fallbacks": []}, "profiles": {}}
+    return {"defaults": {"scout": "", "worker": "", "fallbacks": [], "consultant": ""}, "profiles": {}}
 
 
 def save_config(cfg: dict[str, Any]) -> None:
@@ -1821,14 +1822,15 @@ def call_cli_driver(
         cli_prompt, tmp_prompt = _prepare_safe_cli_arg(prompt, profile["cmd"])
         try:
             perm_args = (
-                ["--dangerously-skip-permissions"] if (writable or is_lead) else ["--mode", "plan"]
+                ["--dangerously-skip-permissions", "--disable-slash-commands"]
+                if (writable or is_lead)
+                else ["--mode", "plan"]
             )
             args = list(profile["cmd"]) + [
                 "-p",
                 cli_prompt,
                 "--output-format",
                 "json",
-                "--disable-slash-commands",
                 "--print-timeout",
                 f"{max(1, int(timeout_sec / 60))}m",
                 *perm_args,
@@ -2093,12 +2095,15 @@ def execute_worker_turn(
     resume_session: Optional[str],
     timeout_minutes: float,
     is_lead: bool = False,
+    role_override: str = "",
 ) -> dict[str, Any]:
     driver = profile["driver"]
     deadline = time.time() + timeout_minutes * 60.0
     model_name = model_override or profile.get("model") or ""
     who = f"{profile_name}（{model_name}）" if model_name else profile_name
-    if is_lead:
+    if role_override == "consultant":
+        prefix_msg = f"正在唤醒第二大脑 {who} 进行独立盲审"
+    elif is_lead:
         prefix_msg = f"正在由总控 {who} 接手本阶段"
     elif writable:
         prefix_msg = f"正在派工兵 {who} 修改代码并自测"
@@ -2443,10 +2448,11 @@ def cmd_profile(args: list[str]) -> None:
         me = detect_host_agent(cfg)
         fb_list = cfg["defaults"].get("fallbacks") or []
         fb_disp = ",".join(fb_list) if fb_list else "未设"
+        cons_disp = cfg["defaults"].get("consultant") or "自动(跨家族)"
         print(f"配置文件: {config_path()}")
         print(
             f"默认安排: scout={cfg['defaults'].get('scout') or '未设'}, "
-            f"worker={cfg['defaults'].get('worker') or '未设'}, fallbacks={fb_disp}\n"
+            f"worker={cfg['defaults'].get('worker') or '未设'}, fallbacks={fb_disp}, consultant={cons_disp}\n"
         )
         for name, p in cfg["profiles"].items():
             self_mark = " (当前主控)" if name == me else ""
@@ -2548,9 +2554,12 @@ def cmd_profile(args: list[str]) -> None:
         return
 
     if sub == "set-default":
-        opts = pop_options(args, "--scout", "--worker", "--fallbacks")
+        opts = pop_options(args, "--scout", "--worker", "--fallbacks", "--consultant")
         if args or not opts:
-            raise ForemanError("用法: profile set-default [--scout <成员>] [--worker <成员>] [--fallbacks w1,w2]", 1)
+            raise ForemanError(
+                "用法: profile set-default [--scout <成员>] [--worker <成员>] [--fallbacks w1,w2] [--consultant <顾问|none>]",
+                1,
+            )
         with state_lock():
             cfg = load_config()
             for role in ("scout", "worker"):
@@ -2571,11 +2580,22 @@ def cmd_profile(args: list[str]) -> None:
                         if cfg["profiles"][fn].get("driver") == "handoff":
                             raise ForemanError(f"剪贴板成员 `{fn}` 需要人工介入，不能设为自动故障转移替补", 1)
                     cfg["defaults"]["fallbacks"] = list(dict.fromkeys(fb_names))
+            if "consultant" in opts:
+                raw_c = opts["consultant"].strip()
+                if not raw_c or raw_c.lower() in ("none", "clear", "auto", "-"):
+                    cfg["defaults"]["consultant"] = ""
+                else:
+                    if raw_c not in cfg["profiles"]:
+                        raise ForemanError(f"第二大脑顾问成员不存在: {raw_c}", 1)
+                    if cfg["profiles"][raw_c].get("driver") == "handoff":
+                        raise ForemanError(f"剪贴板成员 `{raw_c}` 需要人工介入，不能设为自动第二大脑顾问", 1)
+                    cfg["defaults"]["consultant"] = raw_c
             save_config(cfg)
         fb_str = ",".join(cfg["defaults"].get("fallbacks") or []) or "未设"
+        cons_str = cfg["defaults"].get("consultant") or "自动(跨家族)"
         print(
             f"默认配置已更新: scout={cfg['defaults'].get('scout')}, "
-            f"worker={cfg['defaults'].get('worker')}, fallbacks={fb_str}"
+            f"worker={cfg['defaults'].get('worker')}, fallbacks={fb_str}, consultant={cons_str}"
         )
         return
 
@@ -2908,7 +2928,8 @@ def cmd_revise(args: list[str]) -> None:
     if next_round > max_rev and "force" not in switched:
         raise ForemanError(
             f"[熔断保护触发] 任务 {task['task_id']} 已打回 {task['revise_count']} 次（达到上限 max_revise={max_rev}）。\n"
-            "继续反复打回便宜模型会产生负收益的 Token 损耗。建议保留当前已完成的代码骨架，由总控主脑直接修改收尾（若确需强行继续，请加 `--force`）。",
+            "继续反复打回便宜模型会产生负收益的 Token 损耗。建议保留当前已完成的代码骨架，由总控主脑直接修改收尾；"
+            f"若疑陷死循环，可先跑 `python foreman.py consult \"{task['work_dir']}\" \"工单 {task['task_id']} 连续 {task['revise_count']} 次打回未过\" --diff` 请第二大脑盲审（若确需强行继续打回，请加 `--force`）。",
             1,
         )
 
@@ -3192,6 +3213,7 @@ def cmd_stats(args: list[str]) -> None:
     revises = sum(1 for r in records if r.get("mode") == "revise")
     handoffs = sum(1 for r in records if r.get("mode") == "handoff-apply")
     cruises = sum(1 for r in records if str(r.get("mode", "")).startswith("cruise_"))
+    consults = sum(1 for r in records if r.get("mode") == "consult")
     p_tok = sum(int((r.get("usage") or {}).get("prompt_tokens") or 0) for r in records)
     c_tok = sum(int((r.get("usage") or {}).get("completion_tokens") or 0) for r in records)
     cache_tok = sum(int((r.get("usage") or {}).get("cached_tokens") or 0) for r in records)
@@ -3202,6 +3224,7 @@ def cmd_stats(args: list[str]) -> None:
         f"累计调度轮次:   {len(records)} 次 (探路 scout={scouts}, 派单 dispatch={dispatches}, "
         f"打回 revise={revises}, 剪贴板回填={handoffs}"
         + (f", 巡航阶段={cruises}" if cruises else "")
+        + (f", 盲审会诊={consults}" if consults else "")
         + ")"
     )
     if dispatches:
@@ -3359,6 +3382,7 @@ def format_cruise_dashboard(
     *,
     cruise_id: str = "",
     lead_label: str = "",
+    consult_note: str = "",
     active_header: str = "",
     attempt_note: str = "",
     elapsed_sec: Optional[float] = None,
@@ -3381,6 +3405,8 @@ def format_cruise_dashboard(
         meta_parts.append(f"总控: {lead_label}")
     if meta_parts:
         lines.append(f"{vl} " + "   ".join(meta_parts))
+    if consult_note:
+        lines.append(f"{vl} 盲审: {consult_note}")
 
     prog_line = f"进度: {bar}"
     if elapsed_sec is not None:
@@ -3466,6 +3492,195 @@ def cmd_status(args: list[str]) -> None:
         print(f"活跃后台任务 ({len(active_jobs)}):")
         for j in active_jobs:
             print(f"  - {j.get('job_id')} | 模式={j.get('mode')} | 已运行 {_format_duration(_job_elapsed_sec(j))}")
+
+
+# ---------------------------------------------------------------------------
+# Second-Brain Blind Review (`foreman.py consult` & cruise auto-triggers)
+# ---------------------------------------------------------------------------
+
+def _model_family(name: str, profile: dict[str, Any]) -> str:
+    sig = f"{name} {profile.get('model') or ''} {profile.get('label') or ''}".lower()
+    if any(k in sig for k in ("fable", "claude", "opus", "sonnet", "haiku", "anthropic")):
+        return "anthropic"
+    if any(k in sig for k in ("codex", "astra", "gpt-", "gpt_", "openai", "o1", "o3", "o4", "sol")):
+        return "openai"
+    if any(k in sig for k in ("gemini", "agy", "antigravity", "neon", "carbon", "hydrogen")):
+        return "google"
+    if any(k in sig for k in ("deepseek", "ds-")):
+        return "deepseek"
+    return "other"
+
+
+def select_consultant(
+    cfg: dict[str, Any],
+    explicit: Optional[str],
+    primary_name: str,
+) -> Optional[tuple[str, dict[str, Any]]]:
+    profiles = cfg["profiles"]
+    if explicit:
+        if explicit not in profiles:
+            raise ForemanError(f"未找到第二大脑顾问成员 `{explicit}`，已配置: {', '.join(profiles) or '无'}", 1)
+        if profiles[explicit].get("driver") == "handoff":
+            raise ForemanError(f"剪贴板成员 `{explicit}` 需要人工介入，不支持自动第二大脑盲审", 1)
+        return explicit, profiles[explicit]
+
+    configured = (cfg.get("defaults") or {}).get("consultant") or ""
+    if configured:
+        if configured in profiles and configured != primary_name and profiles[configured].get("driver") != "handoff":
+            return configured, profiles[configured]
+        return None
+
+    primary_prof = profiles.get(primary_name) or {}
+    fam = _model_family(primary_name, primary_prof)
+    preferred_by_family: dict[str, tuple[str, ...]] = {
+        "openai": ("fable", "claude-fable", "agy-opus", "claude", "agy-neon", "gemini-neon"),
+        "anthropic": ("codex", "astra-api", "agy-neon"),
+        "google": ("codex", "astra-api", "agy-opus", "claude"),
+        "deepseek": ("agy-opus", "claude", "codex", "astra-api"),
+        "other": ("fable", "agy-opus", "claude", "codex", "astra-api"),
+    }
+    for cand in preferred_by_family.get(fam, ()):
+        if cand in profiles and cand != primary_name and profiles[cand].get("driver") != "handoff":
+            return cand, profiles[cand]
+    return None
+
+
+def _collect_blind_repo_facts(work_dir: str, *, include_diff: bool = False) -> str:
+    git_base = ["git", "-C", work_dir]
+    if subprocess.run(git_base + ["rev-parse", "--is-inside-work-tree"], capture_output=True).returncode != 0:
+        return ""
+    parts: list[str] = []
+    st = subprocess.run(git_base + ["status", "--short"], capture_output=True, text=True, encoding="utf-8", errors="replace")
+    if st.stdout.strip():
+        parts.append("git status --short:\n" + "\n".join(st.stdout.strip().splitlines()[:40]))
+    ds = subprocess.run(git_base + ["diff", "--stat"], capture_output=True, text=True, encoding="utf-8", errors="replace")
+    if ds.stdout.strip():
+        parts.append("git diff --stat:\n" + ds.stdout.strip()[:2000])
+    if include_diff:
+        df = subprocess.run(git_base + ["diff"], capture_output=True, text=True, encoding="utf-8", errors="replace")
+        if df.stdout.strip():
+            body = df.stdout.strip()
+            if len(body) > MAX_AUDIT_DIFF_CHARS:
+                body = body[:MAX_AUDIT_DIFF_CHARS] + "\n... [diff 已截断]"
+            parts.append("git diff:\n" + body)
+    return "\n\n".join(parts)
+
+
+def build_blind_consult_prompt(*, work_dir: str, reason: str, facts: str) -> str:
+    return (
+        "你是一位独立的异构首席架构师，正在执行【第二大脑盲审（Blind Review）】。\n"
+        f"工作区: {work_dir}\n"
+        f"触发原因: {reason}\n\n"
+        "严格纪律：\n"
+        "- **只读诊断**：严禁修改、新建或删除任何文件，严禁执行提交或破坏性命令。\n"
+        "- **独立质疑**：你故意没有拿到前任大脑的自我辩护思路。请完全基于下方客观事实判断，如果第一步假设或阶段设计就错了，请直接指出，不要客气附和。\n\n"
+        f"=== 客观事实 ===\n{facts.strip()}\n================\n\n"
+        "请用简洁中文（≤ 600 字）严格按以下三点输出：\n"
+        "1. **最可能错在哪个底层假设 / 根因**（1～2 条，直击盲点）\n"
+        "2. **为什么顺着现有方向继续打补丁可能是无效循环**\n"
+        "3. **下一步最小代价的验证或修正动作**（可执行、可证伪的具体步骤）\n"
+    )
+
+
+def run_blind_consult(
+    *,
+    consultant_name: str,
+    consultant_profile: dict[str, Any],
+    work_dir: str,
+    reason: str,
+    facts: str,
+    task_id: str,
+    specs_dir: str = "",
+    tag: str = "consult",
+    timeout_minutes: float = 8.0,
+) -> Optional[dict[str, Any]]:
+    prompt = build_blind_consult_prompt(work_dir=work_dir, reason=reason, facts=facts)
+    try:
+        res = execute_worker_turn(
+            consultant_name,
+            consultant_profile,
+            model_override=consultant_profile.get("model") or "",
+            effort_override=consultant_profile.get("effort") or "",
+            work_dir=work_dir,
+            prompt=prompt,
+            writable=False,
+            allow_files=[],
+            forbid_files=[],
+            resume_session=None,
+            timeout_minutes=timeout_minutes,
+            is_lead=False,
+            role_override="consultant",
+        )
+    except ForemanError as err:
+        info_log(f"提示：第二大脑 {consultant_name} 盲审未成功（{str(err)[:160]}），已自动跳过并继续主流程。")
+        return None
+    answer = (res.get("answer") or "").strip()
+    report_file = ""
+    if specs_dir:
+        os.makedirs(specs_dir, exist_ok=True)
+        stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+        report_file = os.path.join(specs_dir, f"consult-{tag}-{stamp}.md")
+        with open(report_file, "w", encoding="utf-8") as cf:
+            cf.write(f"# 第二大脑盲审记录 ({reason})\n\n顾问: `{consultant_name}`\n\n{answer}\n")
+    append_ledger(
+        {
+            "at": _now_iso(),
+            "task_id": task_id,
+            "mode": "consult",
+            "reason": reason,
+            "worker": consultant_name,
+            "driver": consultant_profile["driver"],
+            "duration_sec": res["duration_sec"],
+            "usage": res["usage"],
+        }
+    )
+    info_log(f"第二大脑盲审完成：{consultant_name}（用时 {_format_duration(res['duration_sec'])}）")
+    return {"consultant": consultant_name, "answer": answer, "report_file": report_file, "duration_sec": res["duration_sec"]}
+
+
+def cmd_consult(args: list[str]) -> None:
+    switched = pop_flags(args, "--diff")
+    opts = pop_options(args, "--to", "--primary", "--reason", "--timeout")
+    if len(args) != 2 or not os.path.isdir(args[0]):
+        raise ForemanError(
+            "用法: consult <项目目录> <客观事实/报错/计划文件或描述> [--to <顾问>] [--primary <主脑>] [--reason <原因>] [--diff] [--timeout 8]",
+            1,
+        )
+    work_dir = os.path.realpath(args[0])
+    raw_facts = read_text_or_file(args[1]).strip()
+    if not raw_facts:
+        raise ForemanError("盲审客观事实内容不能为空", 1)
+    reason = (opts.get("reason") or "手动发起第二大脑独立盲审").strip()
+    timeout_min = float(opts["timeout"]) if "timeout" in opts else 8.0
+
+    cfg = load_config()
+    primary_name = opts.get("primary") or detect_host_agent(cfg) or ""
+    picked = select_consultant(cfg, opts.get("to"), primary_name)
+    if picked is None:
+        raise ForemanError(
+            "未检测到可用的异构第二大脑顾问成员，请先用 `profile set-default --consultant <成员>` 指定或通过 `--to <成员>` 传入。",
+            1,
+        )
+    c_name, c_prof = picked
+    facts_parts = [raw_facts]
+    if "diff" in switched:
+        repo_facts = _collect_blind_repo_facts(work_dir, include_diff=True)
+        if repo_facts:
+            facts_parts.append(repo_facts)
+    cid = new_task_id("b")
+    res = run_blind_consult(
+        consultant_name=c_name,
+        consultant_profile=c_prof,
+        work_dir=work_dir,
+        reason=reason,
+        facts="\n\n".join(facts_parts),
+        task_id=cid,
+        timeout_minutes=timeout_min,
+    )
+    if res is None:
+        sys.exit(2)
+    print(f"=== [SECOND-BRAIN BLIND REVIEW] Consultant: {c_name} ({c_prof['driver']}, {_format_duration(res['duration_sec'])}) ===")
+    print(res["answer"])
 
 
 # ---------------------------------------------------------------------------
@@ -3663,13 +3878,16 @@ def build_cruise_final_fix_prompt(
     verify_summary: str,
     lead_name: str,
     specs_dir: str,
+    consult_note: str = "",
 ) -> str:
     foreman_script = os.path.realpath(__file__)
+    consult_block = f"\n=== 第二大脑盲审诊断（请先核验是否戳中根因，再动手修复） ===\n{consult_note.strip()}\n==========================================================\n\n" if consult_note else ""
     return (
         f"你是无人值守巡航模式的最终回归验收修复总控。`{plan_rel}` 所有阶段均已标为 complete，但外部独立总验收命令未通过：\n"
         f"工作区: {work_dir}\n"
         f"失败命令: `{verify_cmd}`\n"
         f"报错输出:\n{verify_summary}\n\n"
+        f"{consult_block}"
         f"请定位根因，小问题直接修复，较大改动写 Spec 到 `{specs_dir}` 并用 `\"{sys.executable}\" \"{foreman_script}\" dispatch . <spec> --me {lead_name} --async` + `wait` 派工兵修复，直到 `{verify_cmd}` 完全通过，追加记录到 `progress.md` 后输出 `[FINAL FIX COMPLETE]` 结束会话。\n"
     )
 
@@ -3696,12 +3914,13 @@ def cmd_cruise(args: list[str]) -> None:
     if os.environ.get(CRUISE_GUARD_ENV):
         raise ForemanError("拒绝执行：当前会话已处于 `cruise` 无人巡航总控内部，严禁嵌套调用 `cruise`。", 5)
     raw_args = list(args)
-    switched = pop_flags(args, "--no-commit", "--verify-each", "--async")
+    switched = pop_flags(args, "--no-commit", "--verify-each", "--async", "--no-consult")
     opts = pop_options(
         args,
         "--lead",
         "--lead-model",
         "--lead-effort",
+        "--consultant",
         "--plan",
         "--verify",
         "--max-phases",
@@ -3712,8 +3931,8 @@ def cmd_cruise(args: list[str]) -> None:
     )
     if len(args) not in (1, 2) or not os.path.isdir(args[0]):
         raise ForemanError(
-            "用法: cruise <项目目录> [总体目标文本或需求文件] [--lead codex] [--plan task_plan.md] "
-            "[--verify \"pytest -q\"] [--max-phases 30] [--max-retries 2] [--no-commit] [--async]",
+            "用法: cruise <项目目录> [总体目标文本或需求文件] [--lead codex] [--consultant <顾问>] [--no-consult] "
+            "[--plan task_plan.md] [--verify \"pytest -q\"] [--max-phases 30] [--max-retries 2] [--no-commit] [--async]",
             1,
         )
     work_dir = os.path.realpath(args[0])
@@ -3732,6 +3951,19 @@ def cmd_cruise(args: list[str]) -> None:
     lead_effort = opts.get("lead_effort") or ""
     lead_model_disp = lead_model or lead_profile.get("model") or ""
     lead_label = f"{lead_name}（{lead_model_disp}）" if lead_model_disp else lead_name
+
+    consult_enabled = "no_consult" not in switched
+    consultant_pair: Optional[tuple[str, dict[str, Any]]] = None
+    if consult_enabled:
+        consultant_pair = select_consultant(cfg, opts.get("consultant"), lead_name)
+    if not consult_enabled:
+        consult_note = "已关闭（单主脑模式）"
+    elif consultant_pair:
+        c_nm, c_pr = consultant_pair
+        c_md = c_pr.get("model") or ""
+        consult_note = f"开启 → {c_nm}（{c_md}）" if c_md else f"开启 → {c_nm}"
+    else:
+        consult_note = "开启（未检测到可用异构顾问，自动跳过）"
 
     if "task_id" in opts:
         if not JOB_ID_RE.fullmatch(opts["task_id"]):
@@ -3765,6 +3997,12 @@ def cmd_cruise(args: list[str]) -> None:
     started_all = time.time()
     lead_sessions = 0
     commits: list[str] = []
+
+    attempts: dict[int, int] = {}
+    last_notes: dict[int, str] = {}
+    consulted_phases: set[int] = set()
+    consult_count = 0
+    rounds_ran = 0
 
     if need_bootstrap:
         info_log(f"阶段 0：正在让总控 {lead_label} 拆解任务并生成 {plan_rel_norm}...")
@@ -3804,15 +4042,31 @@ def cmd_cruise(args: list[str]) -> None:
         if not os.path.isfile(plan_full):
             raise ForemanError(f"总控 `{lead_name}` 未按要求生成 `{plan_rel_norm}`，巡航中止。", 3)
         with open(plan_full, encoding="utf-8") as pf:
-            if not parse_task_plan_phases(pf.read(), from_phase=from_phase):
-                raise ForemanError(f"`{plan_rel_norm}` 中未解析到任何 `### Phase N:` 阶段标题，巡航中止。", 3)
+            plan_after_boot = pf.read()
+        boot_phases = parse_task_plan_phases(plan_after_boot, from_phase=from_phase)
+        if not boot_phases:
+            raise ForemanError(f"`{plan_rel_norm}` 中未解析到任何 `### Phase N:` 阶段标题，巡航中止。", 3)
         if "no_commit" not in switched:
             if sha := _git_auto_commit_phase(work_dir, f"chore(cruise): initialize {plan_rel_norm}"):
                 commits.append(f"{sha} (init plan)")
-
-    attempts: dict[int, int] = {}
-    last_notes: dict[int, str] = {}
-    rounds_ran = 0
+        if consultant_pair:
+            c_res = run_blind_consult(
+                consultant_name=consultant_pair[0],
+                consultant_profile=consultant_pair[1],
+                work_dir=work_dir,
+                reason=f"起飞前盲审新建计划 {plan_rel_norm}",
+                facts=f"项目原始目标：\n{goal_text}\n\n待审核计划（{plan_rel_norm}）：\n{plan_after_boot[:12000]}",
+                task_id=cruise_id,
+                specs_dir=specs_dir,
+                tag="plan",
+            )
+            if c_res:
+                consult_count += 1
+                first_pnum = int(boot_phases[0]["num"])
+                last_notes[first_pnum] = (
+                    f"【第二大脑起飞前盲审建议（{c_res['consultant']}，全文见 {c_res['report_file']}）】\n"
+                    f"{c_res['answer'][:1500]}"
+                )
 
     while rounds_ran < max_phases:
         with open(plan_full, encoding="utf-8") as pf:
@@ -3844,6 +4098,7 @@ def cmd_cruise(args: list[str]) -> None:
                 phases,
                 cruise_id=cruise_id,
                 lead_label=lead_label,
+                consult_note=consult_note,
                 active_header=target["header"],
                 attempt_note=attempt_note,
                 elapsed_sec=time.time() - started_all,
@@ -3898,15 +4153,46 @@ def cmd_cruise(args: list[str]) -> None:
             after_phases = parse_task_plan_phases(pf.read(), from_phase=from_phase)
         updated_target = next((p for p in after_phases if p["num"] == pnum), None)
         if not updated_target or updated_target["status"] != "complete":
+            cur_status = updated_target["status"] if updated_target else "missing"
+            note = (
+                f"上一轮会话结束时 `{plan_rel_norm}` 中该阶段状态仍为 `{cur_status}`，"
+                "请核查遗留工作并在验收通过后将其 `**Status:**` 更新为 `complete`。"
+            )
             if attempts[pnum] <= max_retries:
+                if consultant_pair and pnum not in consulted_phases:
+                    consulted_phases.add(pnum)
+                    prog_tail = ""
+                    prog_path = os.path.join(work_dir, "progress.md")
+                    if os.path.isfile(prog_path):
+                        with open(prog_path, encoding="utf-8", errors="replace") as prf:
+                            prog_tail = "\n".join(prf.read().splitlines()[-25:])
+                    repo_facts = _collect_blind_repo_facts(work_dir, include_diff=False)
+                    facts = (
+                        f"阶段要求（{target['header']}）：\n{target.get('body', '')}\n\n"
+                        f"客观现状：经过第 {attempts[pnum]} 次独立总控会话后，阶段状态仍为 `{cur_status}`。\n\n"
+                        + (f"{repo_facts}\n\n" if repo_facts else "")
+                        + (f"progress.md 末尾摘要：\n{prog_tail}" if prog_tail else "")
+                    )
+                    c_res = run_blind_consult(
+                        consultant_name=consultant_pair[0],
+                        consultant_profile=consultant_pair[1],
+                        work_dir=work_dir,
+                        reason=f"阶段未收敛防死循环盲审：{target['header']}",
+                        facts=facts,
+                        task_id=cruise_id,
+                        specs_dir=specs_dir,
+                        tag=f"phase-{pnum}",
+                    )
+                    if c_res:
+                        consult_count += 1
+                        note += (
+                            f"\n\n【第二大脑防死循环盲审诊断（{c_res['consultant']}，全文见 {c_res['report_file']}）】\n"
+                            f"{c_res['answer'][:1500]}"
+                        )
                 info_log(
                     f"提示：{target['header']} 尚未标为 complete，将在新会话中重试（第 {attempts[pnum] + 1}/{max_retries + 1} 次）"
                 )
-            last_notes[pnum] = (
-                f"上一轮会话结束时 `{plan_rel_norm}` 中该阶段状态仍为 "
-                f"`{updated_target['status'] if updated_target else 'missing'}`，"
-                "请核查遗留工作并在验收通过后将其 `**Status:**` 更新为 `complete`。"
-            )
+            last_notes[pnum] = note
             continue
 
         if "verify_each" in switched and verify_cmd:
@@ -3914,7 +4200,27 @@ def cmd_cruise(args: list[str]) -> None:
             if not v_each["passed"]:
                 with open(plan_full, encoding="utf-8") as pf:
                     raw_plan = pf.read()
-                last_notes[pnum] = f"阶段外部独立验证 `{verify_cmd}` 失败:\n{v_each['summary']}"
+                v_note = f"阶段外部独立验证 `{verify_cmd}` 失败:\n{v_each['summary']}"
+                if attempts[pnum] <= max_retries and consultant_pair and pnum not in consulted_phases:
+                    consulted_phases.add(pnum)
+                    repo_facts = _collect_blind_repo_facts(work_dir, include_diff=False)
+                    c_res = run_blind_consult(
+                        consultant_name=consultant_pair[0],
+                        consultant_profile=consultant_pair[1],
+                        work_dir=work_dir,
+                        reason=f"阶段验证失败盲审：{target['header']}",
+                        facts=f"阶段要求（{target['header']}）：\n{target.get('body', '')}\n\n{v_note}\n\n{repo_facts}",
+                        task_id=cruise_id,
+                        specs_dir=specs_dir,
+                        tag=f"phase-{pnum}-verify",
+                    )
+                    if c_res:
+                        consult_count += 1
+                        v_note += (
+                            f"\n\n【第二大脑盲审诊断（{c_res['consultant']}，全文见 {c_res['report_file']}）】\n"
+                            f"{c_res['answer'][:1500]}"
+                        )
+                last_notes[pnum] = v_note
                 repaired = _reopen_phase_in_plan(raw_plan, target["header"])
                 with open(plan_full, "w", encoding="utf-8") as pf:
                     pf.write(repaired)
@@ -3941,7 +4247,25 @@ def cmd_cruise(args: list[str]) -> None:
     if verify_cmd:
         final_verify = run_independent_verification(work_dir, verify_cmd)
         if not final_verify["passed"]:
-            info_log(f"[CRUISE {cruise_id}] 最终回归验证未通过，拉起最后 1 次全新总控会话执行收敛修复...")
+            info_log(f"最终回归验证未通过，准备拉起最后 1 次全新总控会话执行收敛修复...")
+            final_consult_note = ""
+            if consultant_pair:
+                c_res = run_blind_consult(
+                    consultant_name=consultant_pair[0],
+                    consultant_profile=consultant_pair[1],
+                    work_dir=work_dir,
+                    reason="最终回归验证失败盲审",
+                    facts=(
+                        f"失败命令: `{verify_cmd}`\n报错摘要:\n{final_verify.get('summary', '')}\n\n"
+                        + _collect_blind_repo_facts(work_dir, include_diff=False)
+                    ),
+                    task_id=cruise_id,
+                    specs_dir=specs_dir,
+                    tag="final-verify",
+                )
+                if c_res:
+                    consult_count += 1
+                    final_consult_note = c_res["answer"][:1500]
             fix_prompt = build_cruise_final_fix_prompt(
                 work_dir=work_dir,
                 plan_rel=plan_rel_norm,
@@ -3949,6 +4273,7 @@ def cmd_cruise(args: list[str]) -> None:
                 verify_summary=final_verify.get("summary", ""),
                 lead_name=lead_name,
                 specs_dir=specs_dir,
+                consult_note=final_consult_note,
             )
             execute_worker_turn(
                 lead_name,
@@ -3980,13 +4305,17 @@ def cmd_cruise(args: list[str]) -> None:
             final_phases,
             cruise_id=cruise_id,
             lead_label=lead_label,
+            consult_note=consult_note,
             elapsed_sec=total_dur,
             title="Agent-Foreman 无人巡航完成",
             unicode_ui=_stream_supports_unicode(sys.stdout),
         )
     )
     print(f"=== [FOREMAN CRUISE REPORT] Cruise: {cruise_id} | Lead: {lead_name} ({lead_profile['driver']}) ===")
-    print(f"总耗时: {_format_duration(total_dur)} ({total_dur}s) | 阶段完成度: {done_cnt} / {len(final_phases)} | 独立总控新会话数: {lead_sessions} 次（跨阶段零旧 Diff 堆积）")
+    print(
+        f"总耗时: {_format_duration(total_dur)} ({total_dur}s) | 阶段完成度: {done_cnt} / {len(final_phases)} | "
+        f"独立总控新会话数: {lead_sessions} 次 | 第二大脑盲审: {consult_count} 次"
+    )
     if commits:
         print(f"自动检查点提交 ({len(commits)} 个): " + ", ".join(commits))
     if final_verify.get("ran"):
@@ -4009,6 +4338,7 @@ COMMANDS: dict[str, Callable[[list[str]], None]] = {
     "stats": cmd_stats,
     "wait": cmd_wait,
     "status": cmd_status,
+    "consult": cmd_consult,
     "cruise": cmd_cruise,
     "_run-job": cmd_run_job,
 }
@@ -4021,8 +4351,8 @@ HELP_TEXT = f"""agent-foreman {VERSION} — 轻量主从契约式 AI 调度与�
   foreman.py profile add-api <name> --protocol <openai|anthropic> --base-url <URL> --model <M> [--api-key-env VAR] [--env-file F]
   foreman.py profile add-cli <name> --driver <acp|claude|codex|agy> [--model M] [--env-file F] -- <启动命令...>
   foreman.py profile add-handoff <name> [--label 描述]    添加桌面/网页端剪贴板桥接成员（如消费级豆包客户端）
-  foreman.py profile set-default [--scout S] [--worker W] [--fallbacks w1,w2]
-                                                          设置默认探路斥候、施工工兵与额度耗尽自动替补链
+  foreman.py profile set-default [--scout S] [--worker W] [--fallbacks w1,w2] [--consultant C|none]
+                                                          设置默认斥候、工兵、故障替补链与第二大脑盲审顾问
 
   foreman.py scout <dir> <问题或文件> [--to W] [--copy] [--async]
                                                           只读探路：派便宜模型摸清文件行号与调用链，省主脑上下文
@@ -4031,10 +4361,12 @@ HELP_TEXT = f"""agent-foreman {VERSION} — 轻量主从契约式 AI 调度与�
   foreman.py revise <task_id> <打回指令或文件> [--copy] [--async]
                                                           精准打回：原会话续改（默认最多 2 次，超限触发熔断提醒主脑接管）
   foreman.py wait <task_id...> [--timeout 540] [--any]    阻塞等待 --async 后台任务：等待期间零输出，交卷后一次性返回审计报告（超时退出码 124）
+  foreman.py consult <dir> <客观事实文件或描述> [--to C] [--diff]
+                                                          第二大脑盲审：剥离主脑原辩护思路，只喂客观事实请异构旗舰模型诊断根因与破死循环
   foreman.py status [dir] [--plan task_plan.md] [--from-phase N]
                                                           查看可视化进度条看板与活跃后台任务
-  foreman.py cruise <dir> [目标或文件] [--lead codex] [--verify "pytest -q"] [--async]
-                                                          无人巡航：按 task_plan.md 每阶段拉起全新干净总控会话接力派单，彻底防长任务上下文爆炸
+  foreman.py cruise <dir> [目标或文件] [--lead codex] [--consultant C] [--no-consult] [--verify "pytest -q"] [--async]
+                                                          无人巡航：按 task_plan.md 每阶段换新脑接力派单（默认开启第二大脑盲审，加 --no-consult 关闭）
   foreman.py apply <task_id> [--from-clipboard | --reply-file F]
                                                           补丁回填：解析豆包等网页/桌面端回复的代码块落盘并跑完整验收
   foreman.py worktree <list | accept <id> | discard <id>> 管理 `--worktree` 独立沙箱的合入与销毁

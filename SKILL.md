@@ -54,6 +54,10 @@ description: 主从契约式 AI 调度、验收与多阶段无人巡航台。当
      - 中短途巡航（预计 ≤1 小时）：运行 `cruise ... --async` 后紧接 `foreman.py wait <cruise_id> --timeout 3600`（配合 `yield_time_ms: 300000` 静默收卷汇报）；
      - 数小时通宵巡航（如多阶段 GPU 训练）：用 `Start-Process powershell -WindowStyle Minimized -WorkingDirectory "<项目目录>" -ArgumentList "-NoExit","-Command","python '<目录>/foreman.py' cruise . --lead codex --from-phase N --phase-timeout 240"` 拉起独立最小化守护窗口后立即结束当前聊天回合（聊天端 **0 Token**，任务栏窗口随时可点开看实时阶段进度）。
 3. **工兵故障自动转移**：通过 `profile set-default --fallbacks <备胎1,备胎2>` 配置替补链，主力工兵遇 402/403 余额不足或 429 限流时自动无缝切换。
+4. **第二大脑独立盲审（默认开启，可一句话关闭）**：
+   - **默认开启**：未明确要求关闭时，`cruise` 自动启用异构第二大脑盲审（可通过 `profile set-default --consultant <成员>` 指定如 `fable` / `agy-opus` / `claude`，未指定则自动跨家族挑选）。在**起飞前计划定稿、阶段未收敛防死循环、最终总回归失败** 3 个节点自动只喂客观事实（不喂原辩护思路）做盲审诊断，并注入下一轮总控会话；单个顾问失败不阻断主流程。
+   - **自然语言关闭开关**：只要用户在开局或指令里说了类似 **“本次只用 Astra 一种模型 / 不开启第二大脑盲审 / 关闭盲审 / 不用第二大脑”**，调用 `cruise` 时**必须显式加上 `--no-consult`**（进度看板会显示 `盲审: 已关闭（单主脑模式）`）。
+   - **交互式会话按需调用**：若在普通对话中遇到工单 2 次打回熔断或重大负结果，主动运行 `python <目录>/foreman.py consult <项目目录> "<客观事实或报错>" --diff` 打破锚定死循环。
 
 ## 与文件式记忆系统（PWF）的并行分工
 

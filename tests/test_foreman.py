@@ -1296,6 +1296,150 @@ if __name__ == "__main__":
         self.assertEqual(miss.returncode, 1)
         self.assertIn("未找到计划文件", miss.stderr)
 
+    def test_17_second_brain_consult_and_switch(self) -> None:
+        self.init_git_repo()
+        server = _MockLLMServer()
+        base_url = server.start()
+        try:
+            for name, mod in (("lead-astra", "gpt-6.3-astra"), ("fable-brain", "claude-fable-5-2")):
+                self.assertEqual(
+                    self.run_cli(
+                        "profile",
+                        "add-api",
+                        name,
+                        "--protocol",
+                        "openai",
+                        "--base-url",
+                        base_url,
+                        "--model",
+                        mod,
+                        "--api-key-env",
+                        "TEST_RELAY_KEY",
+                    ).returncode,
+                    0,
+                )
+            self.run_cli("profile", "add-handoff", "doubao")
+            bad_c = self.run_cli("profile", "set-default", "--consultant", "doubao")
+            self.assertEqual(bad_c.returncode, 1)
+            self.assertIn("不能设为自动第二大脑顾问", bad_c.stderr)
+
+            ok_c = self.run_cli("profile", "set-default", "--consultant", "fable-brain")
+            self.assertEqual(ok_c.returncode, 0, ok_c.stderr)
+
+            # 1) Cross-family selection sanity check (auto mode when consultant cleared)
+            fake_cfg = {
+                "defaults": {"consultant": ""},
+                "profiles": {
+                    "lead-astra": {"driver": "api", "model": "gpt-6.3-astra"},
+                    "fable-brain": {"driver": "api", "model": "claude-fable-5-2"},
+                    "claude": {"driver": "claude"},
+                    "doubao": {"driver": "handoff"},
+                },
+            }
+            picked = foreman.select_consultant(fake_cfg, None, "lead-astra")
+            self.assertIsNotNone(picked)
+            self.assertEqual(picked[0], "claude")  # type: ignore[index]
+
+            # 2) Standalone consult command includes git diff and stays read-only
+            with open(os.path.join(self.proj_dir, "calc.py"), "a", encoding="utf-8") as f:
+                f.write("\n# temp note\n")
+            server.scripted_responses = [
+                {
+                    "choices": [{"message": {"role": "assistant", "content": "1. 前提假设有误\n2. 继续打补丁无效\n3. 最小验证动作"}}],
+                    "usage": {"prompt_tokens": 120, "completion_tokens": 30},
+                }
+            ]
+            c_cli = self.run_cli(
+                "consult",
+                self.proj_dir,
+                "连续两次测试失败",
+                "--diff",
+                extra_env={"TEST_RELAY_KEY": "dummy-key"},
+            )
+            self.assertEqual(c_cli.returncode, 0, c_cli.stderr)
+            self.assertIn("[SECOND-BRAIN BLIND REVIEW]", c_cli.stdout)
+            self.assertEqual(server.requests[-1]["body"]["model"], "claude-fable-5-2")
+            self.assertIn("# temp note", json.dumps(server.requests[-1]["body"]["messages"], ensure_ascii=False))
+            # Verify write tools were physically omitted in blind review mode
+            sent_tools = [t["function"]["name"] for t in server.requests[-1]["body"]["tools"]]
+            self.assertEqual(sent_tools, ["list_files", "search_text", "read_file"])
+
+            # 3) Cruise default ON: stalling attempt 1 auto-triggers second-brain blind review once & injects diagnosis
+            server.requests.clear()
+            plan_path = os.path.join(self.proj_dir, "task_plan.md")
+            with open(plan_path, "w", encoding="utf-8") as pf:
+                pf.write("# Plan\n### Phase 1: Fix Loop\n- **Status:** in_progress\n")
+            plan_done = "# Plan\n### Phase 1: Fix Loop\n- **Status:** complete\n"
+            server.scripted_responses = [
+                # Lead attempt 1 stalls (does not mark complete)
+                {"choices": [{"message": {"role": "assistant", "content": "Still investigating..."}}], "usage": {"prompt_tokens": 80, "completion_tokens": 10}},
+                # Auto-triggered second-brain blind review (claude-fable-5-2)!
+                {"choices": [{"message": {"role": "assistant", "content": "ROOT_CAUSE_SENTINEL: 第一步假设错了"}}], "usage": {"prompt_tokens": 100, "completion_tokens": 20}},
+                # Lead attempt 2 receives blind diagnosis and completes Phase 1
+                {
+                    "choices": [
+                        {
+                            "message": {
+                                "role": "assistant",
+                                "content": "",
+                                "tool_calls": [
+                                    {
+                                        "id": "fix_done",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "write_file",
+                                            "arguments": json.dumps({"path": "task_plan.md", "content": plan_done}),
+                                        },
+                                    }
+                                ],
+                            }
+                        }
+                    ],
+                    "usage": {"prompt_tokens": 150, "completion_tokens": 25},
+                },
+                {"choices": [{"message": {"role": "assistant", "content": "[PHASE COMPLETE]"}}], "usage": {"prompt_tokens": 160, "completion_tokens": 10}},
+            ]
+            cr_on = self.run_cli(
+                "cruise",
+                self.proj_dir,
+                "--lead",
+                "lead-astra",
+                "--no-commit",
+                "--max-retries",
+                "1",
+                extra_env={"TEST_RELAY_KEY": "dummy-key"},
+            )
+            self.assertEqual(cr_on.returncode, 0, cr_on.stdout + "\n" + cr_on.stderr)
+            self.assertIn("第二大脑盲审: 1 次", cr_on.stdout)
+            models_called = [r["body"]["model"] for r in server.requests]
+            self.assertEqual(models_called, ["gpt-6.3-astra", "claude-fable-5-2", "gpt-6.3-astra", "gpt-6.3-astra"])
+            self.assertIn("ROOT_CAUSE_SENTINEL", json.dumps(server.requests[2]["body"]["messages"], ensure_ascii=False))
+
+            # 4) Cruise with --no-consult switch: NEVER calls second brain even when stalling
+            server.requests.clear()
+            with open(plan_path, "w", encoding="utf-8") as pf:
+                pf.write("# Plan\n### Phase 1: Single Brain\n- **Status:** in_progress\n")
+            server.scripted_responses = [
+                {"choices": [{"message": {"role": "assistant", "content": "Still stuck"}}], "usage": {"prompt_tokens": 60, "completion_tokens": 5}},
+                {"choices": [{"message": {"role": "assistant", "content": "Still stuck 2"}}], "usage": {"prompt_tokens": 60, "completion_tokens": 5}},
+            ]
+            cr_off = self.run_cli(
+                "cruise",
+                self.proj_dir,
+                "--lead",
+                "lead-astra",
+                "--no-consult",
+                "--no-commit",
+                "--max-retries",
+                "1",
+                extra_env={"TEST_RELAY_KEY": "dummy-key"},
+            )
+            self.assertEqual(cr_off.returncode, 3)
+            self.assertIn("已关闭（单主脑模式）", cr_off.stderr)
+            self.assertTrue(all(r["body"]["model"] == "gpt-6.3-astra" for r in server.requests))
+        finally:
+            server.stop()
+
 
 if __name__ == "__main__":
     unittest.main()
