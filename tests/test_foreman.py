@@ -1262,6 +1262,40 @@ if __name__ == "__main__":
         finally:
             server.stop()
 
+    def test_16_cruise_dashboard_and_status_command(self) -> None:
+        self.assertEqual(foreman._format_duration(42), "42秒")
+        self.assertEqual(foreman._format_duration(125), "2分05秒")
+        self.assertEqual(foreman._format_duration(3720), "1小时02分")
+        self.assertEqual(foreman.format_progress_bar(0, 4, width=8, unicode_ui=False), "[........] 0/4 (0%)")
+        self.assertEqual(foreman.format_progress_bar(2, 4, width=8, unicode_ui=False), "[####....] 2/4 (50%)")
+        self.assertEqual(foreman.format_progress_bar(4, 4, width=8, unicode_ui=True), "[████████] 4/4 (100%)")
+
+        plan_file = os.path.join(self.proj_dir, "task_plan.md")
+        with open(plan_file, "w", encoding="utf-8") as f:
+            f.write(
+                "# Plan\n"
+                "## 历史阶段记录\n"
+                "### Phase 1: Legacy\n- **Status:** pending\n"
+                "## 当前路线\n"
+                "### Phase 8: Metrics\n- **Status:** complete\n"
+                "### Phase 9: Remote Smoke\n- **Status:** in_progress\n"
+                "### Phase 10: Grid Eval\n- **Status:** pending\n"
+            )
+        res = self.run_cli("status", self.proj_dir, "--from-phase", "8")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("1/3 (33%)", res.stdout)
+        self.assertIn("[✓] Phase 8: Metrics", res.stdout)
+        self.assertIn("[>] Phase 9: Remote Smoke", res.stdout)
+        self.assertIn("[ ] Phase 10: Grid Eval", res.stdout)
+        self.assertNotIn("Phase 1: Legacy", res.stdout)
+
+        # Missing plan exits 1 cleanly
+        empty_dir = os.path.join(self.temp_root, "no-plan")
+        os.makedirs(empty_dir, exist_ok=True)
+        miss = self.run_cli("status", empty_dir)
+        self.assertEqual(miss.returncode, 1)
+        self.assertIn("未找到计划文件", miss.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

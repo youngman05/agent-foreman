@@ -33,6 +33,7 @@ import tempfile
 import threading
 import time
 import traceback
+import unicodedata
 import urllib.error
 import urllib.request
 import uuid
@@ -2095,12 +2096,16 @@ def execute_worker_turn(
 ) -> dict[str, Any]:
     driver = profile["driver"]
     deadline = time.time() + timeout_minutes * 60.0
-    role_tag = "lead-cruise" if is_lead else ("write" if writable else "readonly-scout")
+    model_name = model_override or profile.get("model") or ""
+    who = f"{profile_name}（{model_name}）" if model_name else profile_name
+    if is_lead:
+        prefix_msg = f"正在由总控 {who} 接手本阶段"
+    elif writable:
+        prefix_msg = f"正在派工兵 {who} 修改代码并自测"
+    else:
+        prefix_msg = f"正在派斥候 {who} 只读探路"
     with tempfile.NamedTemporaryFile("w+", prefix=f"foreman-{profile_name}-", suffix=".log", delete=False, encoding="utf-8") as log:
-        info_log(
-            f"派发给 {profile_name} (driver={driver}, mode={role_tag}, "
-            f"model={model_override or profile.get('model') or 'default'})，日志: {log.name}"
-        )
+        info_log(f"{prefix_msg} | 日志: {log.name}")
         started = time.time()
         if driver == "api":
             res = call_api_driver(
@@ -3310,6 +3315,160 @@ def cmd_wait(args: list[str]) -> None:
 
 
 # ---------------------------------------------------------------------------
+# Terminal UI Helpers & Read-Only Status Dashboard
+# ---------------------------------------------------------------------------
+
+def _format_duration(seconds: float) -> str:
+    sec = max(0, int(round(seconds)))
+    if sec < 60:
+        return f"{sec}秒"
+    mins, rem = divmod(sec, 60)
+    if mins < 60:
+        return f"{mins}分{rem:02d}秒" if rem else f"{mins}分钟"
+    hours, rem_m = divmod(mins, 60)
+    return f"{hours}小时{rem_m:02d}分"
+
+
+def _stream_supports_unicode(stream: TextIO) -> bool:
+    enc = (getattr(stream, "encoding", None) or "").lower()
+    if "utf" in enc:
+        return True
+    try:
+        "╭│╰─█░✓".encode(enc or "ascii")
+        return True
+    except (LookupError, UnicodeEncodeError):
+        return False
+
+
+def format_progress_bar(done: int, total: int, width: int = 20, *, unicode_ui: bool = True) -> str:
+    safe_total = max(1, total)
+    clamped_done = max(0, min(done, safe_total))
+    filled = int(round((clamped_done / safe_total) * width))
+    pct = int(round((clamped_done / safe_total) * 100))
+    fill_ch = "█" if unicode_ui else "#"
+    empty_ch = "░" if unicode_ui else "."
+    return f"[{fill_ch * filled}{empty_ch * (width - filled)}] {clamped_done}/{total} ({pct}%)"
+
+
+def _display_width(text: str) -> int:
+    return sum(2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1 for ch in text)
+
+
+def format_cruise_dashboard(
+    phases: list[dict[str, Any]],
+    *,
+    cruise_id: str = "",
+    lead_label: str = "",
+    active_header: str = "",
+    attempt_note: str = "",
+    elapsed_sec: Optional[float] = None,
+    title: str = "Agent-Foreman 无人巡航看板",
+    unicode_ui: bool = True,
+    max_width: int = 62,
+) -> str:
+    tl, vl, bl, hl = ("╭", "│", "╰", "─") if unicode_ui else ("+", "|", "+", "-")
+    mark_done = "✓" if unicode_ui else "x"
+    done_cnt = sum(1 for p in phases if p.get("status") == "complete")
+    total_cnt = len(phases)
+    bar = format_progress_bar(done_cnt, total_cnt, width=20, unicode_ui=unicode_ui)
+
+    head_fill = max(4, max_width - _display_width(title) - 5)
+    lines: list[str] = [f"{tl}{hl} {title} {hl * head_fill}"]
+    meta_parts: list[str] = []
+    if cruise_id:
+        meta_parts.append(f"编号: {cruise_id}")
+    if lead_label:
+        meta_parts.append(f"总控: {lead_label}")
+    if meta_parts:
+        lines.append(f"{vl} " + "   ".join(meta_parts))
+
+    prog_line = f"进度: {bar}"
+    if elapsed_sec is not None:
+        prog_line += f"   已用时: {_format_duration(elapsed_sec)}"
+    lines.append(f"{vl} {prog_line}")
+
+    if active_header:
+        cur = f"当前: {active_header}"
+        if attempt_note:
+            cur += f" ({attempt_note})"
+        lines.append(f"{vl} {cur}")
+
+    lines.append(f"{vl}")
+    for p in phases:
+        hdr = str(p.get("header") or "")
+        st = p.get("status")
+        if st == "complete":
+            mark = mark_done
+        elif hdr == active_header or (not active_header and st == "in_progress"):
+            mark = ">"
+        else:
+            mark = " "
+        lines.append(f"{vl}   [{mark}] {hdr}")
+    lines.append(f"{bl}{hl * (max_width - 1)}")
+    return "\n".join(lines)
+
+
+def _list_active_jobs() -> list[dict[str, Any]]:
+    tdir = tasks_dir()
+    if not os.path.isdir(tdir):
+        return []
+    active: list[dict[str, Any]] = []
+    for name in sorted(os.listdir(tdir)):
+        if not name.endswith(".job.json"):
+            continue
+        full = os.path.join(tdir, name)
+        try:
+            with open(full, encoding="utf-8") as f:
+                job = json.load(f)
+        except (OSError, ValueError):
+            continue
+        if job.get("status") == "running":
+            pid = job.get("pid")
+            if pid is None or _pid_alive(int(pid)):
+                active.append(job)
+    return active
+
+
+def cmd_status(args: list[str]) -> None:
+    opts = pop_options(args, "--plan", "--from-phase")
+    if len(args) > 1:
+        raise ForemanError("用法: status [项目目录] [--plan task_plan.md] [--from-phase N]", 1)
+    work_dir = os.path.realpath(args[0]) if args else os.getcwd()
+    if not os.path.isdir(work_dir):
+        raise ForemanError(f"目录不存在: {work_dir}", 1)
+    plan_rel = opts.get("plan") or "task_plan.md"
+    plan_full, plan_rel_norm = safe_resolve_in_workspace(work_dir, plan_rel)
+    if not os.path.isfile(plan_full):
+        raise ForemanError(f"未找到计划文件: {plan_full}", 1)
+    from_phase = int(opts["from_phase"]) if "from_phase" in opts else None
+    with open(plan_full, encoding="utf-8") as pf:
+        phases = parse_task_plan_phases(pf.read(), from_phase=from_phase)
+    if not phases:
+        raise ForemanError(f"`{plan_rel_norm}` 中未解析到有效的阶段（如 `### Phase N:`）。", 1)
+
+    active_jobs = _list_active_jobs()
+    cruise_job = next((j for j in active_jobs if j.get("mode") == "cruise"), None)
+    elapsed: Optional[float] = None
+    cid = ""
+    if cruise_job:
+        cid = str(cruise_job.get("job_id") or "")
+        elapsed = float(_job_elapsed_sec(cruise_job))
+
+    panel = format_cruise_dashboard(
+        phases,
+        cruise_id=cid,
+        elapsed_sec=elapsed,
+        title=f"进度看板 · {os.path.basename(work_dir) or work_dir}",
+        unicode_ui=_stream_supports_unicode(sys.stdout),
+    )
+    print(panel)
+    if active_jobs:
+        print(f"活跃后台任务 ({len(active_jobs)}):")
+        for j in active_jobs:
+            print(f"  - {j.get('job_id')} | 模式={j.get('mode')} | 已运行 {_format_duration(_job_elapsed_sec(j))}")
+
+
+# ---------------------------------------------------------------------------
 # Unmanned Multi-Phase Fresh-Session Cruise Runner (`foreman.py cruise`)
 # ---------------------------------------------------------------------------
 
@@ -3571,6 +3730,8 @@ def cmd_cruise(args: list[str]) -> None:
     lead_name, lead_profile = select_lead_foreman(cfg, opts.get("lead"))
     lead_model = opts.get("lead_model") or ""
     lead_effort = opts.get("lead_effort") or ""
+    lead_model_disp = lead_model or lead_profile.get("model") or ""
+    lead_label = f"{lead_name}（{lead_model_disp}）" if lead_model_disp else lead_name
 
     if "task_id" in opts:
         if not JOB_ID_RE.fullmatch(opts["task_id"]):
@@ -3606,7 +3767,7 @@ def cmd_cruise(args: list[str]) -> None:
     commits: list[str] = []
 
     if need_bootstrap:
-        info_log(f"[CRUISE {cruise_id}] 阶段 0：拉起全新总控 `{lead_name}` 生成 `{plan_rel_norm}` 架构拆解计划...")
+        info_log(f"阶段 0：正在让总控 {lead_label} 拆解任务并生成 {plan_rel_norm}...")
         boot_prompt = build_cruise_bootstrap_prompt(
             work_dir=work_dir,
             plan_rel=plan_rel_norm,
@@ -3676,10 +3837,22 @@ def cmd_cruise(args: list[str]) -> None:
             sys.exit(3)
 
         rounds_ran += 1
-        info_log(
-            f"[CRUISE {cruise_id}] 启动全新干净总控会话 #{lead_sessions + 1} -> "
-            f"{target['header']} (第 {attempts[pnum]}/{max_retries + 1} 次尝试)..."
+        attempt_note = f"第 {attempts[pnum]}/{max_retries + 1} 次尝试"
+        print(
+            "\n"
+            + format_cruise_dashboard(
+                phases,
+                cruise_id=cruise_id,
+                lead_label=lead_label,
+                active_header=target["header"],
+                attempt_note=attempt_note,
+                elapsed_sec=time.time() - started_all,
+                unicode_ui=_stream_supports_unicode(sys.stderr),
+            ),
+            file=sys.stderr,
+            flush=True,
         )
+        phase_started = time.time()
         phase_prompt = build_cruise_phase_prompt(
             work_dir=work_dir,
             plan_rel=plan_rel_norm,
@@ -3725,6 +3898,10 @@ def cmd_cruise(args: list[str]) -> None:
             after_phases = parse_task_plan_phases(pf.read(), from_phase=from_phase)
         updated_target = next((p for p in after_phases if p["num"] == pnum), None)
         if not updated_target or updated_target["status"] != "complete":
+            if attempts[pnum] <= max_retries:
+                info_log(
+                    f"提示：{target['header']} 尚未标为 complete，将在新会话中重试（第 {attempts[pnum] + 1}/{max_retries + 1} 次）"
+                )
             last_notes[pnum] = (
                 f"上一轮会话结束时 `{plan_rel_norm}` 中该阶段状态仍为 "
                 f"`{updated_target['status'] if updated_target else 'missing'}`，"
@@ -3743,10 +3920,15 @@ def cmd_cruise(args: list[str]) -> None:
                     pf.write(repaired)
                 continue
 
+        phase_dur = time.time() - phase_started
         if "no_commit" not in switched:
             if sha := _git_auto_commit_phase(work_dir, f"chore(cruise): complete {target['header']}"):
                 commits.append(f"{sha} ({target['header']})")
-                info_log(f"[CRUISE {cruise_id}] 已完成并自动提交阶段检查点: {sha} - {target['header']}")
+                info_log(f"已完成并存档：{target['header']}（用时 {_format_duration(phase_dur)}，提交 {sha}）")
+            else:
+                info_log(f"已完成：{target['header']}（用时 {_format_duration(phase_dur)}）")
+        else:
+            info_log(f"已完成：{target['header']}（用时 {_format_duration(phase_dur)}）")
     else:
         with open(plan_full, encoding="utf-8") as pf:
             rem = [p for p in parse_task_plan_phases(pf.read(), from_phase=from_phase) if p["status"] != "complete"]
@@ -3793,8 +3975,18 @@ def cmd_cruise(args: list[str]) -> None:
     done_cnt = sum(1 for p in final_phases if p["status"] == "complete")
     total_dur = round(time.time() - started_all, 1)
 
+    print(
+        format_cruise_dashboard(
+            final_phases,
+            cruise_id=cruise_id,
+            lead_label=lead_label,
+            elapsed_sec=total_dur,
+            title="Agent-Foreman 无人巡航完成",
+            unicode_ui=_stream_supports_unicode(sys.stdout),
+        )
+    )
     print(f"=== [FOREMAN CRUISE REPORT] Cruise: {cruise_id} | Lead: {lead_name} ({lead_profile['driver']}) ===")
-    print(f"总耗时: {total_dur}s | 阶段完成度: {done_cnt} / {len(final_phases)} | 独立总控新会话数: {lead_sessions} 次（跨阶段零旧 Diff 堆积）")
+    print(f"总耗时: {_format_duration(total_dur)} ({total_dur}s) | 阶段完成度: {done_cnt} / {len(final_phases)} | 独立总控新会话数: {lead_sessions} 次（跨阶段零旧 Diff 堆积）")
     if commits:
         print(f"自动检查点提交 ({len(commits)} 个): " + ", ".join(commits))
     if final_verify.get("ran"):
@@ -3816,6 +4008,7 @@ COMMANDS: dict[str, Callable[[list[str]], None]] = {
     "worktree": cmd_worktree,
     "stats": cmd_stats,
     "wait": cmd_wait,
+    "status": cmd_status,
     "cruise": cmd_cruise,
     "_run-job": cmd_run_job,
 }
@@ -3838,6 +4031,8 @@ HELP_TEXT = f"""agent-foreman {VERSION} — 轻量主从契约式 AI 调度与�
   foreman.py revise <task_id> <打回指令或文件> [--copy] [--async]
                                                           精准打回：原会话续改（默认最多 2 次，超限触发熔断提醒主脑接管）
   foreman.py wait <task_id...> [--timeout 540] [--any]    阻塞等待 --async 后台任务：等待期间零输出，交卷后一次性返回审计报告（超时退出码 124）
+  foreman.py status [dir] [--plan task_plan.md] [--from-phase N]
+                                                          查看可视化进度条看板与活跃后台任务
   foreman.py cruise <dir> [目标或文件] [--lead codex] [--verify "pytest -q"] [--async]
                                                           无人巡航：按 task_plan.md 每阶段拉起全新干净总控会话接力派单，彻底防长任务上下文爆炸
   foreman.py apply <task_id> [--from-clipboard | --reply-file F]
