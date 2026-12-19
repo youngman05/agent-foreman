@@ -45,9 +45,11 @@
     "driver": "agy",
     "find": ["agy"],
     "paths": [
+      "~/AppData/Local/agy/bin/agy.exe",
       "~/AppData/Local/Programs/Antigravity/resources/app/bin/agy.cmd",
       "~/AppData/Local/Programs/antigravity/resources/app/bin/agy.cmd",
-      "~/.local/bin/agy.exe"
+      "~/.local/bin/agy.exe",
+      "~/.local/bin/agy"
     ],
     "auth_mode": "account"
   },

@@ -1731,6 +1731,7 @@ def call_cli_driver(
     effort_override: str,
     work_dir: str,
     prompt: str,
+    writable: bool = True,
     resume_session: Optional[str],
     log: TextIO,
     deadline: float,
@@ -1818,14 +1819,23 @@ def call_cli_driver(
     if driver == "agy":
         cli_prompt, tmp_prompt = _prepare_safe_cli_arg(prompt, profile["cmd"])
         try:
+            perm_args = (
+                ["--dangerously-skip-permissions"] if (writable or is_lead) else ["--mode", "plan"]
+            )
             args = list(profile["cmd"]) + [
                 "-p",
                 cli_prompt,
                 "--output-format",
                 "json",
+                "--disable-slash-commands",
                 "--print-timeout",
                 f"{max(1, int(timeout_sec / 60))}m",
+                *perm_args,
             ]
+            if tmp_prompt:
+                args += ["--add-dir", os.path.dirname(tmp_prompt)]
+            if is_lead:
+                args += ["--add-dir", home_dir()]
             if model:
                 args += ["--model", model]
             if effort and not re.search(r"-(low|medium|high|xhigh|max)$", model):
@@ -1836,10 +1846,16 @@ def call_cli_driver(
             data = _extract_last_json(stdout)
             if not data or not str(data.get("response") or "").strip():
                 raise ForemanError(f"Antigravity CLI 未返回有效结果: {str(data.get('error') if data else stdout)[:400]}", 2)
+            u = data.get("usage") or {}
             return {
                 "answer": str(data["response"]),
                 "session_id": str(data.get("conversation_id") or resume_session or ""),
-                "usage": {"prompt_tokens": 0, "completion_tokens": 0, "cached_tokens": 0, "tool_calls": 0},
+                "usage": {
+                    "prompt_tokens": int(u.get("input_tokens") or 0),
+                    "completion_tokens": int(u.get("output_tokens") or 0),
+                    "cached_tokens": int(u.get("cache_read_tokens") or 0),
+                    "tool_calls": max(0, int(data.get("num_turns") or 1) - 1),
+                },
             }
         finally:
             if tmp_prompt:
@@ -2120,6 +2136,7 @@ def execute_worker_turn(
                 effort_override=effort_override,
                 work_dir=work_dir,
                 prompt=prompt,
+                writable=writable,
                 resume_session=resume_session,
                 log=log,
                 deadline=deadline,
