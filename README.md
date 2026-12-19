@@ -1,8 +1,18 @@
-# agent-foreman
+<div align="center">
+
+# 🛠️ agent-foreman
+
+**零依赖的“强脑总控 + 快手施工”契约式 AI 编程调度与验收台**
+
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
+[![Python 3.9+](https://img.shields.io/badge/Python-3.9%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
+[![Zero Dependencies](https://img.shields.io/badge/Dependencies-Zero-brightgreen.svg)](#快速安装与初始化)
+[![Agent Skill](https://img.shields.io/badge/Agent_Skill-Claude_%7C_Codex_%7C_Gemini-orange.svg)](#1-克隆并挂载为全局-agent-skill)
+[![GitHub Stars](https://img.shields.io/github/stars/youngman05/agent-foreman?style=social)](https://github.com/youngman05/agent-foreman)
 
 [English](./README_EN.md) | **简体中文**
 
-**零依赖的“强脑总控 + 快手施工”契约式 AI 编程调度与验收台。**
+</div>
 
 让昂贵的旗舰大模型（如 GPT-6.3 Astra、Claude Fable 5.2）只担任**总工程师（Foreman）**——专注于架构设计、编写高密度避坑契约（Spec）和审查真实代码 Diff；把最消耗上下文轮数的“代码探路、样板实现、反复跑测试改报错”外包给便宜快模型或包月账号客户端（如 DeepSeek V4.1 Flash、Kimi K3.1 Pro、Gemini CLI）。
 
@@ -10,7 +20,7 @@
 
 ---
 
-## 解决的核心痛点：为什么多模型分工能省下 70%+ 成本而不降质？
+## 💡 解决的核心痛点：为什么多模型分工能省下 70%+ 成本而不降质？
 
 1. **隔离 `O(N^2)` 试错滚雪球成本**：Coding Agent 单干时，“搜文件 -> 改代码 -> 跑单测报错 -> 读堆栈 -> 再改”动辄循环 15~25 步，前期的几万 Token 上下文会在每一步被重复计费发送。`agent-foreman` 将多步试错循环完全关在便宜工兵的独立会话里，总控主脑只付出 **1 次契约输出 + 1 次干净 Diff 审阅**。
 2. **用“高密度工程契约”抹平模型代差**：资深工程师给便宜模型写清切入行号、复用模块和避坑边界后，产出质量极度接近旗舰模型。`agent-foreman` 通过标准化的 6 段式 Spec 模板让旗舰主脑替你写出这份详尽契约。
@@ -23,7 +33,7 @@
 
 ---
 
-## 工作流架构
+## 🏗️ 工作流架构
 
 ```mermaid
 flowchart LR
@@ -39,7 +49,7 @@ flowchart LR
 
 ---
 
-## 四大统一驱动：通吃“API 中转站 + 本地客户端账号 + 网页/桌面聊天端”
+## 🔌 四大统一驱动：通吃“API 中转站 + 本地客户端账号 + 网页/桌面聊天端”
 
 实际开发中，不同模型的计费与鉴权方式往往并不统一。`agent-foreman` 内置四种驱动，可在同一配置中自由混搭：
 
@@ -52,7 +62,7 @@ flowchart LR
 
 ---
 
-## 快速安装与初始化
+## 🚀 快速安装与初始化
 
 仅需 **Python 3.9+** 与 **Git**，无需 `pip install` 任何依赖。
 

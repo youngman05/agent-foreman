@@ -1,8 +1,18 @@
-# agent-foreman
+<div align="center">
+
+# 🛠️ agent-foreman
+
+**Zero-dependency Architect-Worker AI Dispatch & Verification Console**
+
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
+[![Python 3.9+](https://img.shields.io/badge/Python-3.9%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
+[![Zero Dependencies](https://img.shields.io/badge/Dependencies-Zero-brightgreen.svg)](#quick-start)
+[![Agent Skill](https://img.shields.io/badge/Agent_Skill-Claude_%7C_Codex_%7C_Gemini-orange.svg)](#quick-start)
+[![GitHub Stars](https://img.shields.io/github/stars/youngman05/agent-foreman?style=social)](https://github.com/youngman05/agent-foreman)
 
 **English** | [简体中文](./README.md)
 
-**Zero-dependency Architect-Worker AI Dispatch & Verification Console.**
+</div>
 
 Let a frontier reasoning model (such as GPT-6.3 Astra or Claude Fable 5.2) act purely as your **Engineering Foreman**—focusing on architecture, authoring high-density specifications with explicit guardrails, and reviewing ground-truth Git diffs—while delegating codebase scouting and multi-step edit/test loops to fast, low-cost worker models or account-authenticated local clients (such as DeepSeek V4.1 Flash, Kimi K3.1 Pro, or Gemini CLI).
 
@@ -10,7 +20,7 @@ Unlike heavyweight multi-window desktop IDEs (e.g., Orca or T3 Code), `agent-for
 
 ---
 
-## Why Architect-Worker Dispatch Cuts Token Costs by 70%+ Without Losing Quality
+## 💡 Why Architect-Worker Dispatch Cuts Token Costs by 70%+ Without Losing Quality
 
 1. **Isolating `O(N^2)` Trial-and-Error Context Bloat**: When a frontier agent searches files, edits boilerplate, hits test failures, reads stack traces, and retries across 20 tool calls, tens of thousands of input tokens are re-billed on every turn. `agent-foreman` traps that entire trial-and-error loop inside the worker session; the Foreman only pays for **one concise Spec out + one clean Git Diff review in**.
 2. **Closing the Capability Gap via High-Density Specs**: When an experienced engineer specifies exact file anchors, reusable helpers, and edge-case pitfalls, fast models produce near-frontier code. `agent-foreman` enforces a structured 6-section Engineering Spec template so the Foreman writes those guardrails for you.
@@ -23,7 +33,7 @@ Unlike heavyweight multi-window desktop IDEs (e.g., Orca or T3 Code), `agent-for
 
 ---
 
-## Four Unified Drivers: API Relays, Local OAuth Accounts & GUI Chat Bridges
+## 🔌 Four Unified Drivers: API Relays, Local OAuth Accounts & GUI Chat Bridges
 
 Real-world setups mix API relays, OAuth CLI subscriptions, and desktop chat apps. `agent-foreman` unifies all four under a single profile system:
 
@@ -34,7 +44,7 @@ Real-world setups mix API relays, OAuth CLI subscriptions, and desktop chat apps
 
 ---
 
-## Quick Start
+## 🚀 Quick Start
 
 Requires **Python 3.9+** and **Git** only.
 
