@@ -42,14 +42,15 @@ class _MockLLMServer:
                 body = json.loads(raw)
                 parent.requests.append({"path": self.path, "headers": dict(self.headers), "body": body})
                 if parent.scripted_responses:
-                    reply = parent.scripted_responses.pop(0)
+                    reply = dict(parent.scripted_responses.pop(0))
                 else:
                     reply = {
                         "choices": [{"message": {"role": "assistant", "content": "Default mock done."}}],
                         "usage": {"prompt_tokens": 100, "completion_tokens": 20},
                     }
+                status_code = int(reply.pop("_http_status", 200))
                 encoded = json.dumps(reply, ensure_ascii=False).encode("utf-8")
-                self.send_response(200)
+                self.send_response(status_code)
                 self.send_header("Content-Type", "application/json; charset=utf-8")
                 self.send_header("Content-Length", str(len(encoded)))
                 self.end_headers()
@@ -877,6 +878,379 @@ if __name__ == "__main__":
         )
         self.assertEqual(hoff.returncode, 1)
         self.assertIn("不支持 --async", hoff.stderr)
+
+    def test_13_worker_quota_failover_chain(self) -> None:
+        self.init_git_repo()
+        server = _MockLLMServer()
+        base_url = server.start()
+        try:
+            for name, mod in (("primary-broke", "broke-model"), ("backup-ok", "backup-model")):
+                self.assertEqual(
+                    self.run_cli(
+                        "profile",
+                        "add-api",
+                        name,
+                        "--protocol",
+                        "openai",
+                        "--base-url",
+                        base_url,
+                        "--model",
+                        mod,
+                        "--api-key-env",
+                        "TEST_RELAY_KEY",
+                    ).returncode,
+                    0,
+                )
+            self.run_cli("profile", "add-handoff", "doubao")
+            # Handoff profile must be rejected as an automated fallback
+            bad_fb = self.run_cli("profile", "set-default", "--fallbacks", "doubao")
+            self.assertEqual(bad_fb.returncode, 1)
+            self.assertIn("不能设为自动故障转移替补", bad_fb.stderr)
+
+            ok_fb = self.run_cli("profile", "set-default", "--worker", "primary-broke", "--fallbacks", "backup-ok")
+            self.assertEqual(ok_fb.returncode, 0, ok_fb.stderr)
+
+            server.scripted_responses = [
+                # Request 1 (to primary-broke): HTTP 403 quota exhausted!
+                {
+                    "_http_status": 403,
+                    "error": {
+                        "code": "insufficient_estimated_quota",
+                        "message": "Insufficient quota for estimated cost.",
+                        "type": "billing_error",
+                    },
+                },
+                # Request 2 (auto-failover to backup-ok): edits calc.py cleanly using backup-model!
+                {
+                    "choices": [
+                        {
+                            "message": {
+                                "role": "assistant",
+                                "content": "",
+                                "tool_calls": [
+                                    {
+                                        "id": "fb_1",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "edit_file",
+                                            "arguments": json.dumps(
+                                                {
+                                                    "path": "calc.py",
+                                                    "old_text": "def add(a, b):\n    return a + b",
+                                                    "new_text": "def add(a, b):\n    return a + b\n\ndef inc(x):\n    return x + 1",
+                                                }
+                                            ),
+                                        },
+                                    }
+                                ],
+                            }
+                        }
+                    ],
+                    "usage": {"prompt_tokens": 250, "completion_tokens": 35},
+                },
+                {
+                    "choices": [{"message": {"role": "assistant", "content": "替补工兵已完成 inc(x)"}}],
+                    "usage": {"prompt_tokens": 300, "completion_tokens": 20},
+                },
+            ]
+            spec = (
+                "Allow-Files: calc.py\n"
+                f'Verify-Cmd: "{sys.executable}" -c "import calc; assert calc.inc(4) == 5"\n'
+                "## 目标\n在 calc.py 实现 inc(x) 返回 x + 1，禁止触碰其他文件。\n"
+            )
+            disp = self.run_cli("dispatch", self.proj_dir, spec, extra_env={"TEST_RELAY_KEY": "dummy-key"})
+            self.assertEqual(disp.returncode, 0, disp.stdout + "\n" + disp.stderr)
+            self.assertIn("Worker: backup-ok", disp.stdout)
+            self.assertIn("自动无缝切换至替补工兵 `backup-ok`", disp.stdout)
+            self.assertEqual(server.requests[0]["body"]["model"], "broke-model")
+            self.assertEqual(server.requests[1]["body"]["model"], "backup-model")
+        finally:
+            server.stop()
+
+    def test_14_parse_pwf_task_plan_formats(self) -> None:
+        pwf_doc = """# Task Plan: Demo
+## Phases
+### Phase 1: Discovery
+<!--
+  STATUS VALUES:
+  - complete: Finished
+-->
+- [ ] Read docs
+- **Status:** complete
+
+### Phase 2: Core Logic
+- [ ] Write module
+- **Status:** in_progress
+
+### 阶段 3：集成回归 [pending]
+- [ ] 跑通集成测试
+"""
+        phases = foreman.parse_task_plan_phases(pwf_doc)
+        self.assertEqual(len(phases), 3)
+        self.assertEqual([p["status"] for p in phases], ["complete", "in_progress", "pending"])
+        reopened = foreman._reopen_phase_in_plan(pwf_doc, 1)
+        self.assertEqual(foreman.parse_task_plan_phases(reopened)[0]["status"], "in_progress")
+
+    def test_15_cruise_multi_phase_fresh_sessions_and_circuit_breaker(self) -> None:
+        self.init_git_repo()
+        server = _MockLLMServer()
+        base_url = server.start()
+        try:
+            for name, mod in (("lead-astra", "gpt-6.3-astra"), ("worker-flash", "deepseek-flash")):
+                self.assertEqual(
+                    self.run_cli(
+                        "profile",
+                        "add-api",
+                        name,
+                        "--protocol",
+                        "openai",
+                        "--base-url",
+                        base_url,
+                        "--model",
+                        mod,
+                        "--api-key-env",
+                        "TEST_RELAY_KEY",
+                    ).returncode,
+                    0,
+                )
+            self.run_cli("profile", "set-default", "--scout", "worker-flash", "--worker", "worker-flash")
+
+            plan_v0 = (
+                "# Task Plan: Calc Upgrade\n\n## Phases\n\n"
+                "### Phase 1: Implement sub\n- **Status:** in_progress\n\n"
+                "### Phase 2: Implement mul\n- **Status:** pending\n"
+            )
+            plan_v1 = (
+                "# Task Plan: Calc Upgrade\n\n## Phases\n\n"
+                "### Phase 1: Implement sub\n- **Status:** complete\n\n"
+                "### Phase 2: Implement mul\n- **Status:** in_progress\n"
+            )
+            plan_v2 = (
+                "# Task Plan: Calc Upgrade\n\n## Phases\n\n"
+                "### Phase 1: Implement sub\n- **Status:** complete\n\n"
+                "### Phase 2: Implement mul\n- **Status:** complete\n"
+            )
+            ext_spec_p1 = os.path.join(self.temp_root, "p1_spec.md")
+            with open(ext_spec_p1, "w", encoding="utf-8") as sf:
+                sf.write("Allow-Files: calc.py\n## 目标\n在 calc.py 新增 sub(a, b)，禁止改其他文件。\n")
+
+            server.scripted_responses = [
+                # --- Session 1 (Bootstrap Phase 0): Lead creates task_plan.md, findings.md, progress.md ---
+                {
+                    "choices": [
+                        {
+                            "message": {
+                                "role": "assistant",
+                                "content": "",
+                                "tool_calls": [
+                                    {
+                                        "id": "boot_1",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "write_file",
+                                            "arguments": json.dumps({"path": "task_plan.md", "content": plan_v0}),
+                                        },
+                                    },
+                                    {
+                                        "id": "boot_2",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "write_file",
+                                            "arguments": json.dumps({"path": "findings.md", "content": "# Findings\n"}),
+                                        },
+                                    },
+                                    {
+                                        "id": "boot_3",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "write_file",
+                                            "arguments": json.dumps({"path": "progress.md", "content": "# Progress\n"}),
+                                        },
+                                    },
+                                ],
+                            }
+                        }
+                    ],
+                    "usage": {"prompt_tokens": 300, "completion_tokens": 60},
+                },
+                {
+                    "choices": [{"message": {"role": "assistant", "content": "[PLAN READY]"}}],
+                    "usage": {"prompt_tokens": 360, "completion_tokens": 10},
+                },
+                # --- Session 2 (Fresh Lead Session for Phase 1): Lead invokes `foreman.py dispatch` to worker-flash! ---
+                {
+                    "choices": [
+                        {
+                            "message": {
+                                "role": "assistant",
+                                "content": "",
+                                "tool_calls": [
+                                    {
+                                        "id": "p1_disp",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "run_command",
+                                            "arguments": json.dumps(
+                                                {
+                                                    "command": f'"{sys.executable}" "{FOREMAN_PY}" dispatch . "{ext_spec_p1}" --to worker-flash --me lead-astra'
+                                                }
+                                            ),
+                                        },
+                                    }
+                                ],
+                            }
+                        }
+                    ],
+                    "usage": {"prompt_tokens": 400, "completion_tokens": 50},
+                },
+                # Nested worker-flash turn 1 & 2 (inside Phase 1's dispatch subprocess):
+                {
+                    "choices": [
+                        {
+                            "message": {
+                                "role": "assistant",
+                                "content": "",
+                                "tool_calls": [
+                                    {
+                                        "id": "w1_edit",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "edit_file",
+                                            "arguments": json.dumps(
+                                                {
+                                                    "path": "calc.py",
+                                                    "old_text": "def add(a, b):\n    return a + b",
+                                                    "new_text": "def add(a, b):\n    return a + b\n\ndef sub(a, b):\n    return a - b",
+                                                }
+                                            ),
+                                        },
+                                    }
+                                ],
+                            }
+                        }
+                    ],
+                    "usage": {"prompt_tokens": 220, "completion_tokens": 35},
+                },
+                {
+                    "choices": [{"message": {"role": "assistant", "content": "sub(a, b) 已完成"}}],
+                    "usage": {"prompt_tokens": 260, "completion_tokens": 15},
+                },
+                # Back in Lead Session 2: audits report and marks Phase 1 complete in task_plan.md
+                {
+                    "choices": [
+                        {
+                            "message": {
+                                "role": "assistant",
+                                "content": "",
+                                "tool_calls": [
+                                    {
+                                        "id": "p1_done",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "write_file",
+                                            "arguments": json.dumps({"path": "task_plan.md", "content": plan_v1}),
+                                        },
+                                    }
+                                ],
+                            }
+                        }
+                    ],
+                    "usage": {"prompt_tokens": 520, "completion_tokens": 30},
+                },
+                {
+                    "choices": [{"message": {"role": "assistant", "content": "[PHASE COMPLETE]"}}],
+                    "usage": {"prompt_tokens": 560, "completion_tokens": 10},
+                },
+                # --- Session 3 (Brand-new Fresh Lead Session for Phase 2: small <30-line edit directly + mark complete) ---
+                {
+                    "choices": [
+                        {
+                            "message": {
+                                "role": "assistant",
+                                "content": "",
+                                "tool_calls": [
+                                    {
+                                        "id": "p2_edit",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "edit_file",
+                                            "arguments": json.dumps(
+                                                {
+                                                    "path": "calc.py",
+                                                    "old_text": "def sub(a, b):\n    return a - b",
+                                                    "new_text": "def sub(a, b):\n    return a - b\n\ndef mul(a, b):\n    return a * b",
+                                                }
+                                            ),
+                                        },
+                                    },
+                                    {
+                                        "id": "p2_done",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "write_file",
+                                            "arguments": json.dumps({"path": "task_plan.md", "content": plan_v2}),
+                                        },
+                                    },
+                                ],
+                            }
+                        }
+                    ],
+                    "usage": {"prompt_tokens": 410, "completion_tokens": 45},
+                },
+                {
+                    "choices": [{"message": {"role": "assistant", "content": "[PHASE COMPLETE]"}}],
+                    "usage": {"prompt_tokens": 470, "completion_tokens": 10},
+                },
+            ]
+
+            verify_all = f'"{sys.executable}" -c "import calc; assert calc.sub(9, 4) == 5 and calc.mul(6, 7) == 42"'
+            cr_res = self.run_cli(
+                "cruise",
+                self.proj_dir,
+                "分两阶段依次为 calc.py 实现 sub 与 mul",
+                "--lead",
+                "lead-astra",
+                "--verify",
+                verify_all,
+                extra_env={"TEST_RELAY_KEY": "dummy-key"},
+            )
+            self.assertEqual(cr_res.returncode, 0, cr_res.stdout + "\n" + cr_res.stderr)
+            self.assertIn("[FOREMAN CRUISE REPORT]", cr_res.stdout)
+            self.assertIn("阶段完成度: 2 / 2", cr_res.stdout)
+            self.assertIn("独立总控新会话数: 3 次", cr_res.stdout)
+            self.assertIn("外部最终回归验收: [PASS]", cr_res.stdout)
+
+            # Crucial invariant: Phase 2's fresh Lead session started with ONLY [system, user] (2 messages),
+            # carrying ZERO accumulated Diff/tool history from Bootstrap or Phase 1!
+            phase2_first_req = server.requests[7]["body"]
+            self.assertEqual(phase2_first_req["model"], "gpt-6.3-astra")
+            self.assertEqual(len(phase2_first_req["messages"]), 2)
+
+            git_log = subprocess.run(
+                ["git", "log", "--oneline"], cwd=self.proj_dir, check=True, capture_output=True, text=True
+            ).stdout
+            self.assertIn("complete Phase 1", git_log)
+            self.assertIn("complete Phase 2", git_log)
+
+            # Circuit breaker check: stalled phase with --max-retries 0 stops immediately with exit 3
+            with open(os.path.join(self.proj_dir, "task_plan.md"), "w", encoding="utf-8") as pf:
+                pf.write("# Task Plan\n### Phase 1: Stuck\n- **Status:** in_progress\n")
+            server.scripted_responses = [
+                {"choices": [{"message": {"role": "assistant", "content": "Did nothing"}}], "usage": {"prompt_tokens": 50, "completion_tokens": 5}}
+            ]
+            stall_res = self.run_cli(
+                "cruise",
+                self.proj_dir,
+                "--lead",
+                "lead-astra",
+                "--max-retries",
+                "0",
+                extra_env={"TEST_RELAY_KEY": "dummy-key"},
+            )
+            self.assertEqual(stall_res.returncode, 3)
+            self.assertIn("[FOREMAN CRUISE CIRCUIT BREAKER]", stall_res.stdout)
+        finally:
+            server.stop()
 
 
 if __name__ == "__main__":

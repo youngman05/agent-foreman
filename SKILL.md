@@ -43,6 +43,15 @@ description: 主从契约式 AI 调度与验收台。让你当前使用的旗舰
        - 若工具为 V8 JS 编排器 `exec`：首行写 `// @exec: {"yield_time_ms": 300000, "max_output_tokens": 12000}`，并在同一段 JS 内用 `while (r.session_id !== undefined) { r = await tools.write_stdin({session_id: r.session_id, chars: "", yield_time_ms: 300000}); out += r.output; }` 本地等完再 `text(out)`；若 `exec` 返回 `cell_id`，调 `wait` 工具时显式传 `yield_time_ms: 300000`。
      - **Claude Code / Antigravity**：将 `foreman.py wait <task_id>` 设为后台命令运行后立即结束当前回复，等系统完成通知自动唤醒，禁止主动轮询。
 
+## 超长周期无人巡航（`cruise` 分阶段换新脑 + 工兵自动替补）
+
+面对 **10～30+ 个模块的超长周期项目**，在同一个总控对话里连续审阅几十轮 Diff 仍会导致主脑上下文累积膨胀，且半夜单一工兵可能撞上额度耗尽或限流：
+- **工兵故障自动转移**：运行 `python <目录>/foreman.py profile set-default --fallbacks <备胎1,备胎2>`，当主力工兵遇到 HTTP 402/403 余额不足、429 限流或服务超时且尚未污染工作区时，调度台自动无缝切到替补工兵继续施工。
+- **`1 Phase = 1 全新总控会话` 无人巡航**：运行 `python <目录>/foreman.py cruise <项目目录> [总体目标或需求文件] [--lead codex] [--verify "<总测试命令>"] [--async]`：
+  1. 若仓库尚无 `task_plan.md`，先拉起一次总控拆解出 `### Phase 1..N`；
+  2. 随后每推进 1 个 Phase 都拉起**全新的干净总控进程**（只读 `task_plan.md` / `findings.md` / `progress.md`，彻底清零前序阶段已完结的旧 Diff 历史），内部自动按 `--async` + `wait` 派工兵施工验收、更新阶段状态并自动创建 Git 检查点提交；
+  3. 若某一阶段连续重试超限自动触发熔断停机，全部阶段完成后在外部独立跑通 `--verify` 总回归测试才交卷。
+
 ## 与文件式记忆系统（PWF）的并行分工
 
 当项目根目录使用 `task_plan.md`、`progress.md`、`findings.md` 维护上下文记忆时：

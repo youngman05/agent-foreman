@@ -52,6 +52,7 @@ except ImportError:  # POSIX
 VERSION = "0.1.0"
 HERE = os.path.dirname(os.path.realpath(__file__))
 RECURSION_GUARD_ENV = "AGENT_FOREMAN_WORKER"
+CRUISE_GUARD_ENV = "AGENT_FOREMAN_CRUISE_ACTIVE"
 DEFAULT_TIMEOUT_MINUTES = float(os.environ.get("AGENT_FOREMAN_TIMEOUT", "30"))
 DEFAULT_VERIFY_TIMEOUT_SEC = int(os.environ.get("AGENT_FOREMAN_VERIFY_TIMEOUT", "180"))
 MAX_AUDIT_DIFF_CHARS = 24000
@@ -69,6 +70,13 @@ PROFILE_NAME_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]*$")
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 CMD_META_RE = re.compile(r"[\r\n&|<>^%]")
 AUTH_ERROR_RE = re.compile(r"login|sign.?in|登录|authenticat|unauthori[sz]ed|api.?key|not logged in|401|403", re.I)
+FAILOVER_ERROR_RE = re.compile(
+    r"HTTP (?:402|403|408|429|500|502|503|504)\b"
+    r"|insufficient[_a-z]*quota|billing_error|quota[ _-]*exceeded|resource_exhausted"
+    r"|rate[ _-]*limit|too many requests|out of [a-z ]*credits|spending limit"
+    r"|网络连接失败|no longer supported|执行超时|运行超时|overloaded",
+    re.I,
+)
 
 HOST_SESSION_ENVS: tuple[str, ...] = (
     "ANTIGRAVITY_AGENT",
@@ -228,14 +236,15 @@ def load_config(required: bool = True) -> dict[str, Any]:
             raise ForemanError(f"配置文件读取失败 ({path}): {err}", 1)
         if not isinstance(data, dict) or not isinstance(data.get("profiles"), dict):
             raise ForemanError(f"配置文件结构非法 ({path})，缺少 profiles 对象", 1)
-        data.setdefault("defaults", {"scout": "", "worker": ""})
+        data.setdefault("defaults", {"scout": "", "worker": "", "fallbacks": []})
+        data["defaults"].setdefault("fallbacks", [])
         return data
     if required:
         raise ForemanError(
             f"尚未初始化配置 ({path} 不存在)。请先运行 `python foreman.py init` 自动扫描本机工具或添加成员。",
             4,
         )
-    return {"defaults": {"scout": "", "worker": ""}, "profiles": {}}
+    return {"defaults": {"scout": "", "worker": "", "fallbacks": []}, "profiles": {}}
 
 
 def save_config(cfg: dict[str, Any]) -> None:
@@ -469,16 +478,32 @@ def load_env_file(env_file: str) -> dict[str, str]:
     return parsed
 
 
-def build_worker_env(profile: dict[str, Any]) -> dict[str, str]:
+def build_worker_env(profile: dict[str, Any], *, is_lead: bool = False) -> dict[str, str]:
     env = dict(os.environ)
     for var in HOST_SESSION_ENVS:
         env.pop(var, None)
-    env[RECURSION_GUARD_ENV] = "1"
+    if is_lead:
+        env.pop(RECURSION_GUARD_ENV, None)
+        env[CRUISE_GUARD_ENV] = "1"
+    else:
+        env[RECURSION_GUARD_ENV] = "1"
     if os.name == "nt":
         env.setdefault("PYTHONUTF8", "1")
         env.setdefault("PYTHONIOENCODING", "utf-8")
     if profile.get("env_file"):
         env.update(load_env_file(profile["env_file"]))
+    if os.name == "nt" and not any(
+        env.get(k) for k in ("HTTPS_PROXY", "HTTP_PROXY", "https_proxy", "http_proxy", "ALL_PROXY", "all_proxy")
+    ):
+        sys_proxies = urllib.request.getproxies()
+        http_p = sys_proxies.get("http") or sys_proxies.get("https")
+        https_p = sys_proxies.get("https") or sys_proxies.get("http")
+        if http_p:
+            env["HTTP_PROXY"] = http_p
+        if https_p:
+            env["HTTPS_PROXY"] = https_p
+        if http_p or https_p:
+            env.setdefault("NO_PROXY", "127.0.0.1,localhost")
     return env
 
 
@@ -1309,11 +1334,12 @@ def call_api_driver(
     resume_session: Optional[str],
     log: TextIO,
     deadline: float,
+    is_lead: bool = False,
 ) -> dict[str, Any]:
     protocol = profile.get("protocol") or "openai"
     if protocol not in VALID_PROTOCOLS:
         raise ForemanError(f"未知的 API 协议: {protocol}", 1)
-    env = build_worker_env(profile)
+    env = build_worker_env(profile, is_lead=is_lead)
     api_key = _resolve_api_key(profile, env)
     model = model_override or profile.get("model") or ""
     if not model:
@@ -1484,9 +1510,10 @@ def call_acp_driver(
     resume_session: Optional[str],
     log: TextIO,
     deadline: float,
+    is_lead: bool = False,
 ) -> dict[str, Any]:
     launch = normalize_launch_cmd(profile["cmd"])
-    env = build_worker_env(profile)
+    env = build_worker_env(profile, is_lead=is_lead)
     start_pos = log.tell()
     try:
         proc = subprocess.Popen(
@@ -1707,11 +1734,12 @@ def call_cli_driver(
     resume_session: Optional[str],
     log: TextIO,
     deadline: float,
+    is_lead: bool = False,
 ) -> dict[str, Any]:
     driver = profile["driver"]
     model = model_override or profile.get("model") or ""
     effort = effort_override or profile.get("effort") or ""
-    env = build_worker_env(profile)
+    env = build_worker_env(profile, is_lead=is_lead)
     timeout_sec = max(5.0, deadline - time.time())
 
     if driver == "claude":
@@ -1722,7 +1750,7 @@ def call_cli_driver(
             args += ["--effort", effort]
         if resume_session:
             args += ["--resume", resume_session]
-        if os.name == "nt":
+        if os.name == "nt" or is_lead:
             args += ["--permission-mode", "bypassPermissions"]
         else:
             box = {"sandbox": {"enabled": True, "autoAllowBashIfSandboxed": True}}
@@ -1746,11 +1774,16 @@ def call_cli_driver(
         os.close(fd)
         start_pos = log.tell()
         try:
+            codex_sandbox = (
+                ["-c", 'approval_policy="never"', "-c", 'sandbox_mode="danger-full-access"']
+                if is_lead
+                else ["-c", 'sandbox_mode="workspace-write"']
+            )
             args = (
                 list(profile["cmd"])
                 + ["exec"]
                 + (["resume"] if resume_session else [])
-                + ["--skip-git-repo-check", "-c", 'sandbox_mode="workspace-write"']
+                + ["--skip-git-repo-check", *codex_sandbox]
             )
             if model:
                 args += ["-c", f"model={json.dumps(model)}"]
@@ -2042,12 +2075,14 @@ def execute_worker_turn(
     forbid_files: list[str],
     resume_session: Optional[str],
     timeout_minutes: float,
+    is_lead: bool = False,
 ) -> dict[str, Any]:
     driver = profile["driver"]
     deadline = time.time() + timeout_minutes * 60.0
+    role_tag = "lead-cruise" if is_lead else ("write" if writable else "readonly-scout")
     with tempfile.NamedTemporaryFile("w+", prefix=f"foreman-{profile_name}-", suffix=".log", delete=False, encoding="utf-8") as log:
         info_log(
-            f"派发给 {profile_name} (driver={driver}, mode={'write' if writable else 'readonly-scout'}, "
+            f"派发给 {profile_name} (driver={driver}, mode={role_tag}, "
             f"model={model_override or profile.get('model') or 'default'})，日志: {log.name}"
         )
         started = time.time()
@@ -2063,6 +2098,7 @@ def execute_worker_turn(
                 resume_session=resume_session,
                 log=log,
                 deadline=deadline,
+                is_lead=is_lead,
             )
         elif driver == "acp":
             res = call_acp_driver(
@@ -2075,6 +2111,7 @@ def execute_worker_turn(
                 resume_session=resume_session,
                 log=log,
                 deadline=deadline,
+                is_lead=is_lead,
             )
         elif driver in ("claude", "codex", "agy"):
             res = call_cli_driver(
@@ -2086,12 +2123,90 @@ def execute_worker_turn(
                 resume_session=resume_session,
                 log=log,
                 deadline=deadline,
+                is_lead=is_lead,
             )
         else:
             raise ForemanError(f"无法直接同步执行的驱动: {driver}", 1)
         res["duration_sec"] = round(time.time() - started, 2)
         res["log_path"] = log.name
         return res
+
+
+def build_failover_chain(
+    cfg: dict[str, Any],
+    primary_name: str,
+    host_me: Optional[str],
+    *,
+    disable_failover: bool = False,
+) -> list[tuple[str, dict[str, Any]]]:
+    profiles = cfg["profiles"]
+    chain: list[tuple[str, dict[str, Any]]] = [(primary_name, profiles[primary_name])]
+    if disable_failover or profiles[primary_name].get("driver") == "handoff":
+        return chain
+    seen = {primary_name}
+    raw_fb = (cfg.get("defaults") or {}).get("fallbacks") or []
+    for fb in raw_fb:
+        if fb in profiles and fb not in seen and fb != host_me and profiles[fb].get("driver") != "handoff":
+            chain.append((fb, profiles[fb]))
+            seen.add(fb)
+    return chain
+
+
+def execute_worker_with_failover(
+    candidates: list[tuple[str, dict[str, Any]]],
+    *,
+    explicit_model: str,
+    effort_override: str,
+    work_dir: str,
+    prompt: str,
+    writable: bool,
+    allow_files: list[str],
+    forbid_files: list[str],
+    resume_session: Optional[str],
+    timeout_minutes: float,
+    original_spec_for_fallback: str = "",
+) -> tuple[str, dict[str, Any], dict[str, Any]]:
+    attempt_snap = take_workspace_snapshot(work_dir) if writable and len(candidates) > 1 else None
+    last_err: Optional[ForemanError] = None
+    for idx, (cand_name, cand_prof) in enumerate(candidates):
+        cand_model = explicit_model if (idx == 0 and explicit_model) else (cand_prof.get("model") or "")
+        cand_effort = effort_override if idx == 0 else (cand_prof.get("effort") or "")
+        cand_resume = resume_session if idx == 0 else None
+        cand_prompt = prompt
+        if idx > 0 and resume_session and original_spec_for_fallback:
+            cand_prompt = (
+                f"（背景：原会话成员因额度或连接故障已自动切换由你接手，此前原 Spec 如下）\n"
+                f"{original_spec_for_fallback}\n\n{prompt}"
+            )
+        try:
+            res = execute_worker_turn(
+                cand_name,
+                cand_prof,
+                model_override=cand_model,
+                effort_override=cand_effort,
+                work_dir=work_dir,
+                prompt=cand_prompt,
+                writable=writable,
+                allow_files=allow_files,
+                forbid_files=forbid_files,
+                resume_session=cand_resume,
+                timeout_minutes=timeout_minutes,
+            )
+            return cand_name, cand_prof, res
+        except ForemanError as err:
+            last_err = err
+            is_last = idx >= len(candidates) - 1
+            if is_last or not FAILOVER_ERROR_RE.search(str(err)):
+                raise
+            if writable and attempt_snap is not None:
+                touched = diff_snapshots(attempt_snap, take_workspace_snapshot(work_dir))["all"]
+                if touched:
+                    info_log(f"成员 `{cand_name}` 故障前已写入部分文件 ({', '.join(touched[:3])})，为安全起见取消自动切换。")
+                    raise
+            next_name = candidates[idx + 1][0]
+            info_log(f"[FAILOVER] 成员 `{cand_name}` 触发额度/限流/不可用故障 ({str(err)[:160]})，自动切换至替补 `{next_name}`...")
+    assert last_err is not None
+    raise last_err
 
 
 def format_audit_report(
@@ -2304,8 +2419,13 @@ def cmd_profile(args: list[str]) -> None:
     if sub == "list":
         cfg = load_config()
         me = detect_host_agent(cfg)
+        fb_list = cfg["defaults"].get("fallbacks") or []
+        fb_disp = ",".join(fb_list) if fb_list else "未设"
         print(f"配置文件: {config_path()}")
-        print(f"默认安排: scout={cfg['defaults'].get('scout') or '未设'}, worker={cfg['defaults'].get('worker') or '未设'}\n")
+        print(
+            f"默认安排: scout={cfg['defaults'].get('scout') or '未设'}, "
+            f"worker={cfg['defaults'].get('worker') or '未设'}, fallbacks={fb_disp}\n"
+        )
         for name, p in cfg["profiles"].items():
             self_mark = " (当前主控)" if name == me else ""
             extra = []
@@ -2406,9 +2526,9 @@ def cmd_profile(args: list[str]) -> None:
         return
 
     if sub == "set-default":
-        opts = pop_options(args, "--scout", "--worker")
+        opts = pop_options(args, "--scout", "--worker", "--fallbacks")
         if args or not opts:
-            raise ForemanError("用法: profile set-default [--scout <成员>] [--worker <成员>]", 1)
+            raise ForemanError("用法: profile set-default [--scout <成员>] [--worker <成员>] [--fallbacks w1,w2]", 1)
         with state_lock():
             cfg = load_config()
             for role in ("scout", "worker"):
@@ -2417,8 +2537,24 @@ def cmd_profile(args: list[str]) -> None:
                     if target not in cfg["profiles"]:
                         raise ForemanError(f"成员不存在: {target}", 1)
                     cfg["defaults"][role] = target
+            if "fallbacks" in opts:
+                raw = opts["fallbacks"].strip()
+                if not raw or raw.lower() in ("none", "clear", "-"):
+                    cfg["defaults"]["fallbacks"] = []
+                else:
+                    fb_names = [x.strip() for x in raw.split(",") if x.strip()]
+                    for fn in fb_names:
+                        if fn not in cfg["profiles"]:
+                            raise ForemanError(f"替补成员不存在: {fn}", 1)
+                        if cfg["profiles"][fn].get("driver") == "handoff":
+                            raise ForemanError(f"剪贴板成员 `{fn}` 需要人工介入，不能设为自动故障转移替补", 1)
+                    cfg["defaults"]["fallbacks"] = list(dict.fromkeys(fb_names))
             save_config(cfg)
-        print(f"默认配置已更新: scout={cfg['defaults'].get('scout')}, worker={cfg['defaults'].get('worker')}")
+        fb_str = ",".join(cfg["defaults"].get("fallbacks") or []) or "未设"
+        print(
+            f"默认配置已更新: scout={cfg['defaults'].get('scout')}, "
+            f"worker={cfg['defaults'].get('worker')}, fallbacks={fb_str}"
+        )
         return
 
     if sub == "remove":
@@ -2438,7 +2574,7 @@ def cmd_profile(args: list[str]) -> None:
 
 def cmd_scout(args: list[str]) -> None:
     raw_args = list(args)
-    switched = pop_flags(args, "--copy", "--async")
+    switched = pop_flags(args, "--copy", "--async", "--no-failover")
     opts = pop_options(args, "--to", "--me", "--model", "--effort", "--context", "--timeout", "--task-id")
     if len(args) != 2 or not os.path.isdir(args[0]):
         raise ForemanError(
@@ -2488,10 +2624,10 @@ def cmd_scout(args: list[str]) -> None:
         return
 
     before_snap = take_workspace_snapshot(work_dir)
-    res = execute_worker_turn(
-        worker_name,
-        profile,
-        model_override=opts.get("model", ""),
+    candidates = build_failover_chain(cfg, worker_name, me, disable_failover=("no_failover" in switched))
+    worker_name, profile, res = execute_worker_with_failover(
+        candidates,
+        explicit_model=opts.get("model", ""),
         effort_override=opts.get("effort", ""),
         work_dir=work_dir,
         prompt=prompt,
@@ -2538,7 +2674,7 @@ def _ensure_clean_worktree(work_dir: str, switched: set[str]) -> None:
 
 def cmd_dispatch(args: list[str]) -> None:
     raw_args = list(args)
-    switched = pop_flags(args, "--worktree", "--allow-dirty", "--strict-spec", "--copy", "--async")
+    switched = pop_flags(args, "--worktree", "--allow-dirty", "--strict-spec", "--copy", "--async", "--no-failover")
     opts = pop_options(
         args,
         "--to",
@@ -2666,10 +2802,11 @@ def cmd_dispatch(args: list[str]) -> None:
         print(f"  (或保存到文件后运行: python foreman.py apply {task_id} --reply-file <回复文件>)")
         return
 
-    res = execute_worker_turn(
-        worker_name,
-        profile,
-        model_override=task_record["model"],
+    primary_worker = worker_name
+    candidates = build_failover_chain(cfg, worker_name, me, disable_failover=("no_failover" in switched))
+    worker_name, profile, res = execute_worker_with_failover(
+        candidates,
+        explicit_model=opts.get("model", ""),
         effort_override=task_record["effort"],
         work_dir=work_dir,
         prompt=prompt,
@@ -2679,6 +2816,12 @@ def cmd_dispatch(args: list[str]) -> None:
         resume_session=None,
         timeout_minutes=timeout_min,
     )
+    extra_notes: list[str] = []
+    if worker_name != primary_worker:
+        task_record["worker"] = worker_name
+        task_record["driver"] = profile["driver"]
+        task_record["model"] = profile.get("model") or ""
+        extra_notes.append(f"原工兵 `{primary_worker}` 故障不可用，调度台已自动无缝切换至替补工兵 `{worker_name}` 完成施工。")
 
     after_snap = take_workspace_snapshot(work_dir)
     changes = diff_snapshots(baseline_snap, after_snap)
@@ -2716,6 +2859,7 @@ def cmd_dispatch(args: list[str]) -> None:
             violations=violations,
             verify_result=verify_res,
             diff_text=diff_text,
+            extra_notes=extra_notes or None,
         )
     )
     if violations or verify_res.get("passed") is False:
@@ -2724,8 +2868,8 @@ def cmd_dispatch(args: list[str]) -> None:
 
 def cmd_revise(args: list[str]) -> None:
     raw_args = list(args)
-    switched = pop_flags(args, "--force", "--copy", "--async")
-    opts = pop_options(args, "--verify", "--context", "--timeout")
+    switched = pop_flags(args, "--force", "--copy", "--async", "--no-failover")
+    opts = pop_options(args, "--verify", "--context", "--timeout", "--me")
     if len(args) != 2:
         raise ForemanError("用法: revise <task_id> <打回修改意见或文件> [--verify <命令>] [--force] [--copy]", 1)
 
@@ -2796,10 +2940,12 @@ def cmd_revise(args: list[str]) -> None:
         # Fallback if a CLI didn't emit session_id: prepend original spec summary
         prompt = f"（背景：这是基于此前 Spec 的第 {next_round} 次修正，原 Spec 如下）\n{task.get('spec_text', '')}\n\n" + prompt
 
-    res = execute_worker_turn(
-        worker_name,
-        profile,
-        model_override=task.get("model") or "",
+    primary_worker = worker_name
+    me = detect_host_agent(cfg, opts.get("me"))
+    candidates = build_failover_chain(cfg, worker_name, me, disable_failover=("no_failover" in switched))
+    worker_name, profile, res = execute_worker_with_failover(
+        candidates,
+        explicit_model="",
         effort_override=task.get("effort") or "",
         work_dir=work_dir,
         prompt=prompt,
@@ -2808,7 +2954,15 @@ def cmd_revise(args: list[str]) -> None:
         forbid_files=task["forbid_files"],
         resume_session=resume_sid,
         timeout_minutes=timeout_min,
+        original_spec_for_fallback=task.get("spec_text", ""),
     )
+    extra_notes: list[str] = []
+    if worker_name != primary_worker:
+        task["worker"] = worker_name
+        task["driver"] = profile["driver"]
+        task["model"] = profile.get("model") or ""
+        task["session_id"] = ""
+        extra_notes.append(f"原工兵 `{primary_worker}` 故障不可用，调度台已自动切换至替补工兵 `{worker_name}` 完成本次修订。")
 
     after_snap = take_workspace_snapshot(work_dir)
     changes = diff_snapshots(task["baseline_snapshot"], after_snap)
@@ -2849,6 +3003,7 @@ def cmd_revise(args: list[str]) -> None:
             violations=violations,
             verify_result=verify_res,
             diff_text=diff_text,
+            extra_notes=extra_notes or None,
         )
     )
     if violations or verify_res.get("passed") is False:
@@ -3014,13 +3169,19 @@ def cmd_stats(args: list[str]) -> None:
     dispatches = sum(1 for r in records if r.get("mode") == "dispatch")
     revises = sum(1 for r in records if r.get("mode") == "revise")
     handoffs = sum(1 for r in records if r.get("mode") == "handoff-apply")
+    cruises = sum(1 for r in records if str(r.get("mode", "")).startswith("cruise_"))
     p_tok = sum(int((r.get("usage") or {}).get("prompt_tokens") or 0) for r in records)
     c_tok = sum(int((r.get("usage") or {}).get("completion_tokens") or 0) for r in records)
     cache_tok = sum(int((r.get("usage") or {}).get("cached_tokens") or 0) for r in records)
     t_calls = sum(int((r.get("usage") or {}).get("tool_calls") or 0) for r in records)
 
     print("=== Agent-Foreman 调度与省流账本 ===")
-    print(f"累计调度轮次:   {len(records)} 次 (探路 scout={scouts}, 派单 dispatch={dispatches}, 打回 revise={revises}, 剪贴板回填={handoffs})")
+    print(
+        f"累计调度轮次:   {len(records)} 次 (探路 scout={scouts}, 派单 dispatch={dispatches}, "
+        f"打回 revise={revises}, 剪贴板回填={handoffs}"
+        + (f", 巡航阶段={cruises}" if cruises else "")
+        + ")"
+    )
     if dispatches:
         print(f"平均打回率:     {revises / dispatches:.2f} 轮/单")
     print(f"隔离工兵工具步: {t_calls} 步 (这些多轮试错循环已从总控主脑的 O(N^2) 上下文中完全剥离)")
@@ -3131,6 +3292,482 @@ def cmd_wait(args: list[str]) -> None:
     sys.exit(3 if 3 in codes else max(c for c in codes if c != 0))
 
 
+# ---------------------------------------------------------------------------
+# Unmanned Multi-Phase Fresh-Session Cruise Runner (`foreman.py cruise`)
+# ---------------------------------------------------------------------------
+
+PHASE_HEADING_RE = re.compile(
+    r"^(#{2,4})\s*(Phase\s+\d+[^\r\n]*|阶段\s*[0-9一二三四五六七八九十]+[^\r\n]*)",
+    re.I | re.M,
+)
+PHASE_STATUS_LINE_RE = re.compile(
+    r"(?:\*\*(?:Status|状态)\s*[:：]?\*\*\s*[:：]?|(?:^|\n)\s*[-*]?\s*(?:Status|状态)\s*[:：])\s*`?([A-Za-z_\-\u4e00-\u9fa5]+)`?",
+    re.I,
+)
+PHASE_BRACKET_RE = re.compile(r"\[(complete|completed|done|skipped|in_progress|in-progress|pending|todo|已完成|进行中|待办)\]", re.I)
+
+
+def _normalize_phase_status(token: str) -> Optional[str]:
+    low = token.strip().lower()
+    if low in ("complete", "completed", "done", "skipped", "pass", "passed", "已完成", "完成", "跳过"):
+        return "complete"
+    if low in ("in_progress", "in-progress", "active", "running", "working", "进行中"):
+        return "in_progress"
+    if low in ("pending", "todo", "not_started", "waiting", "待办", "未开始"):
+        return "pending"
+    return None
+
+
+def parse_task_plan_phases(plan_text: str) -> list[dict[str, Any]]:
+    """Parse PWF `task_plan.md` phases (`### Phase N: ...` + `- **Status:** pending|in_progress|complete`)."""
+    cleaned = re.sub(r"<!--.*?-->", "", plan_text, flags=re.S)
+    matches = list(PHASE_HEADING_RE.finditer(cleaned))
+    if not matches:
+        return []
+    any_heading_re = re.compile(r"^(#{1,4})\s+\S", re.M)
+    all_headings = list(any_heading_re.finditer(cleaned))
+    phases: list[dict[str, Any]] = []
+    for idx, m in enumerate(matches):
+        level = len(m.group(1))
+        header_title = m.group(2).strip()
+        body_start = m.end()
+        body_end = len(cleaned)
+        for hm in all_headings:
+            if hm.start() <= m.start():
+                continue
+            if len(hm.group(1)) <= level:
+                body_end = hm.start()
+                break
+        body = cleaned[body_start:body_end].strip()
+        status: Optional[str] = None
+        sm = PHASE_STATUS_LINE_RE.search(body)
+        if sm:
+            status = _normalize_phase_status(sm.group(1))
+        if status is None:
+            bm = PHASE_BRACKET_RE.search(header_title) or PHASE_BRACKET_RE.search(body)
+            if bm:
+                status = _normalize_phase_status(bm.group(1))
+        if status is None:
+            checked = len(re.findall(r"^\s*[-*]\s*\[[xX]\]", body, re.M))
+            unchecked = len(re.findall(r"^\s*[-*]\s*\[\s\]", body, re.M))
+            if checked > 0 and unchecked == 0:
+                status = "complete"
+            elif checked > 0 and unchecked > 0:
+                status = "in_progress"
+        phases.append(
+            {
+                "num": idx + 1,
+                "header": header_title,
+                "status": status or "pending",
+                "body": body,
+            }
+        )
+    return phases
+
+
+def select_lead_foreman(cfg: dict[str, Any], explicit_lead: Optional[str]) -> tuple[str, dict[str, Any]]:
+    profiles = cfg["profiles"]
+    if explicit_lead:
+        if explicit_lead not in profiles:
+            raise ForemanError(f"未找到总控成员 `{explicit_lead}`，已配置: {', '.join(profiles) or '无'}", 1)
+        if profiles[explicit_lead].get("driver") == "handoff":
+            raise ForemanError(f"成员 `{explicit_lead}` 为剪贴板桥接驱动，不支持无人值守 cruise 总控", 1)
+        return explicit_lead, profiles[explicit_lead]
+    for preferred in ("codex", "astra-api", "claude", "antigravity"):
+        if preferred in profiles and profiles[preferred].get("driver") != "handoff":
+            return preferred, profiles[preferred]
+    for name, prof in profiles.items():
+        if prof.get("driver") != "handoff":
+            return name, prof
+    raise ForemanError("没有可用于 cruise 无人巡航的自动总控成员，请先配置 codex / claude / api 成员", 4)
+
+
+def _git_auto_commit_phase(work_dir: str, message: str) -> Optional[str]:
+    git_base = ["git", "-C", work_dir]
+    rev = subprocess.run(git_base + ["rev-parse", "--is-inside-work-tree"], capture_output=True, text=True)
+    if rev.returncode != 0:
+        return None
+    subprocess.run(git_base + ["add", "-A"], capture_output=True)
+    for ign in IGNORED_DIRS:
+        subprocess.run(git_base + ["reset", "-q", "--", ign], capture_output=True)
+    diff_cached = subprocess.run(git_base + ["diff", "--cached", "--quiet"], capture_output=True)
+    if diff_cached.returncode == 0:
+        return None
+    email_chk = subprocess.run(git_base + ["config", "user.email"], capture_output=True, text=True)
+    commit_cmd = list(git_base)
+    if not (email_chk.stdout or "").strip():
+        commit_cmd += ["-c", "user.name=agent-foreman", "-c", "user.email=foreman@local"]
+    commit_res = subprocess.run(commit_cmd + ["commit", "-m", message], capture_output=True, text=True, encoding="utf-8", errors="replace")
+    if commit_res.returncode != 0:
+        return None
+    sha = subprocess.run(git_base + ["rev-parse", "--short", "HEAD"], capture_output=True, text=True)
+    return (sha.stdout or "").strip() or "committed"
+
+
+def build_cruise_bootstrap_prompt(
+    *,
+    work_dir: str,
+    plan_rel: str,
+    goal_text: str,
+    verify_cmd: str,
+    lead_name: str,
+) -> str:
+    foreman_script = os.path.realpath(__file__)
+    return (
+        f"你是无人值守巡航模式（Cruise Phase 0: 架构拆解总控）的中央总工程师。\n"
+        f"工作区路径: {work_dir}\n"
+        f"调度台脚本: \"{sys.executable}\" \"{foreman_script}\"\n\n"
+        f"=== 项目总体目标 ===\n{goal_text.strip()}\n====================\n\n"
+        "请在本轮会话中**只完成架构摸底与阶段规划（禁止在本轮直接开始写业务代码）**：\n"
+        f"1. 如对代码库结构不熟悉，可调用 `\"{sys.executable}\" \"{foreman_script}\" scout . \"<探路问题>\" --me {lead_name}` 快速摸清目录与关键文件。\n"
+        f"2. 在项目根目录创建 `{plan_rel}`、`findings.md`、`progress.md`：\n"
+        f"   - `{plan_rel}` 必须将总体目标拆分为 2～10 个边界清晰、可独立验证的阶段，每个阶段标题格式严格使用 `### Phase N: <阶段名>`，并在阶段末尾包含 `- **Status:** pending`（将 `Phase 1` 标为 `- **Status:** in_progress`）。\n"
+        + (f"   - 总体回归验证命令为：`{verify_cmd}`，请在规划各阶段验收标准时对齐。\n" if verify_cmd else "")
+        + "3. 写完三份规划记忆文件后立即输出 `[PLAN READY]` 并结束当前会话（禁止向人类提问；后续每个 Phase 会由全新的干净总控会话逐一接力执行，确保零上下文膨胀）。\n"
+    )
+
+
+def build_cruise_phase_prompt(
+    *,
+    work_dir: str,
+    plan_rel: str,
+    target_phase: dict[str, Any],
+    total_phases: int,
+    attempt_no: int,
+    max_attempts: int,
+    verify_cmd: str,
+    lead_name: str,
+    specs_dir: str,
+    last_note: str,
+) -> str:
+    foreman_script = os.path.realpath(__file__)
+    retry_banner = f"\n[上轮未完成重试提示 ({attempt_no}/{max_attempts})]: {last_note}\n" if last_note else ""
+    return (
+        f"你是无人值守巡航模式（1 Phase = 1 全新干净上下文会话）的中央总工程师（Foreman）。\n"
+        f"当前工作区: {work_dir}\n"
+        f"当前负责阶段 ({target_phase['num']}/{total_phases}): `{target_phase['header']}`\n"
+        f"调度台命令入口: `\"{sys.executable}\" \"{foreman_script}\"`（派单/探路请始终带上 `--me {lead_name}`）\n"
+        f"外部临时 Spec 存放目录: `{specs_dir}`（请将派给工兵的 Spec `.md` 写到此目录，严禁写进项目仓库内以免触发脏目录保护）\n"
+        f"{retry_banner}\n"
+        "=== 本轮强制无人作业流程（严禁向用户提问或中途停顿） ===\n"
+        f"1. 先读取 `{plan_rel}`、`findings.md` 以及 `progress.md` 末尾最新进展，确认 `{target_phase['header']}` 的交付物与约束。\n"
+        "2. 严格锁定本阶段范围：**本轮会话只允许完成当前这 1 个 Phase**，严禁跨阶段提前施工后续 Phase。\n"
+        "3. 主从分工与静默等待：\n"
+        "   - ≤30 行、≤2 个文件的极小改动可由你直接修改并跑测试；\n"
+        f"   - 其余编码与单测任务必须写明包含 `Allow-Files` / `Forbid-Files` / `Verify-Cmd` 的高密度 Spec 到 `{specs_dir}`，调用 `dispatch . <spec文件> --me {lead_name} --async` 后台派给便宜工兵，再用 `wait <task_id>` 静默阻塞收卷（禁止轮询日志）。\n"
+        "   - 对工兵交卷报告执行零信任 Diff 审计；若有缺陷用 `revise <task_id> \"<指令>\" --async` + `wait` 打回（最多 2 次，超限由你亲自改完最后 10% 收尾）。\n"
+        + (f"4. 阶段完成前请确保验证通过（全局参考验证命令: `{verify_cmd}`）。\n" if verify_cmd else "4. 阶段完成前请确保本阶段相关单元/集成测试真实跑通。\n")
+        + f"5. **状态落盘交棒（必做）**：确认代码与测试全部通过后，增量更新 `{plan_rel}` 将 `{target_phase['header']}` 的 `**Status:**` 改为 `complete`（若有下一阶段可标为 `in_progress`），并将关键发现与本阶段变更摘要分别追加到 `findings.md` 和 `progress.md`，最后输出 `[PHASE COMPLETE]` 立即结束会话。\n"
+    )
+
+
+def build_cruise_final_fix_prompt(
+    *,
+    work_dir: str,
+    plan_rel: str,
+    verify_cmd: str,
+    verify_summary: str,
+    lead_name: str,
+    specs_dir: str,
+) -> str:
+    foreman_script = os.path.realpath(__file__)
+    return (
+        f"你是无人值守巡航模式的最终回归验收修复总控。`{plan_rel}` 所有阶段均已标为 complete，但外部独立总验收命令未通过：\n"
+        f"工作区: {work_dir}\n"
+        f"失败命令: `{verify_cmd}`\n"
+        f"报错输出:\n{verify_summary}\n\n"
+        f"请定位根因，小问题直接修复，较大改动写 Spec 到 `{specs_dir}` 并用 `\"{sys.executable}\" \"{foreman_script}\" dispatch . <spec> --me {lead_name} --async` + `wait` 派工兵修复，直到 `{verify_cmd}` 完全通过，追加记录到 `progress.md` 后输出 `[FINAL FIX COMPLETE]` 结束会话。\n"
+    )
+
+
+def _reopen_phase_in_plan(plan_text: str, phase_num: int) -> str:
+    matches = list(PHASE_HEADING_RE.finditer(plan_text))
+    if phase_num < 1 or phase_num > len(matches):
+        return plan_text
+    start = matches[phase_num - 1].end()
+    end = matches[phase_num].start() if phase_num < len(matches) else len(plan_text)
+    segment = plan_text[start:end]
+    new_seg = re.sub(
+        r"(\*\*(?:Status|状态)\s*[:：]?\*\*\s*[:：]?\s*`?)(?:complete|completed|done|已完成)(`?)",
+        r"\1in_progress\2",
+        segment,
+        count=1,
+        flags=re.I,
+    )
+    return plan_text[:start] + new_seg + plan_text[end:]
+
+
+def cmd_cruise(args: list[str]) -> None:
+    if os.environ.get(CRUISE_GUARD_ENV):
+        raise ForemanError("拒绝执行：当前会话已处于 `cruise` 无人巡航总控内部，严禁嵌套调用 `cruise`。", 5)
+    raw_args = list(args)
+    switched = pop_flags(args, "--no-commit", "--verify-each", "--async")
+    opts = pop_options(
+        args,
+        "--lead",
+        "--lead-model",
+        "--lead-effort",
+        "--plan",
+        "--verify",
+        "--max-phases",
+        "--max-retries",
+        "--phase-timeout",
+        "--task-id",
+    )
+    if len(args) not in (1, 2) or not os.path.isdir(args[0]):
+        raise ForemanError(
+            "用法: cruise <项目目录> [总体目标文本或需求文件] [--lead codex] [--plan task_plan.md] "
+            "[--verify \"pytest -q\"] [--max-phases 30] [--max-retries 2] [--no-commit] [--async]",
+            1,
+        )
+    work_dir = os.path.realpath(args[0])
+    goal_text = read_text_or_file(args[1]).strip() if len(args) == 2 else ""
+    plan_rel = opts.get("plan") or "task_plan.md"
+    plan_full, plan_rel_norm = safe_resolve_in_workspace(work_dir, plan_rel)
+    verify_cmd = (opts.get("verify") or "").strip()
+    max_phases = max(1, int(opts.get("max_phases") or 30))
+    max_retries = max(0, int(opts.get("max_retries") or 2))
+    phase_timeout = float(opts["phase_timeout"]) if "phase_timeout" in opts else 45.0
+
+    cfg = load_config()
+    lead_name, lead_profile = select_lead_foreman(cfg, opts.get("lead"))
+    lead_model = opts.get("lead_model") or ""
+    lead_effort = opts.get("lead_effort") or ""
+
+    if "task_id" in opts:
+        if not JOB_ID_RE.fullmatch(opts["task_id"]):
+            raise ForemanError(f"--task-id 非法: {opts['task_id']!r}", 1)
+        cruise_id = opts["task_id"]
+    else:
+        cruise_id = new_task_id("c")
+
+    need_bootstrap = not os.path.isfile(plan_full)
+    if not need_bootstrap:
+        with open(plan_full, encoding="utf-8") as pf:
+            if not parse_task_plan_phases(pf.read()):
+                need_bootstrap = True
+    if need_bootstrap and not goal_text:
+        raise ForemanError(
+            f"项目目录中未找到有效的 `{plan_rel_norm}`（需含 `### Phase N:` 章节）。\n"
+            f"请传入总体目标文本或需求文件以自动拆解规划，例如: `python foreman.py cruise {work_dir} ./goal.md`",
+            1,
+        )
+
+    if "async" in switched:
+        sub_argv = ["cruise"] + [a for a in raw_args if a != "--async"]
+        if "task_id" not in opts:
+            sub_argv += ["--task-id", cruise_id]
+        spawn_async_job(cruise_id, "cruise", sub_argv)
+        print_async_ack(cruise_id, lead_name)
+        return
+
+    specs_dir = os.path.join(home_dir(), "specs", cruise_id)
+    os.makedirs(specs_dir, exist_ok=True)
+    started_all = time.time()
+    lead_sessions = 0
+    commits: list[str] = []
+
+    if need_bootstrap:
+        info_log(f"[CRUISE {cruise_id}] 阶段 0：拉起全新总控 `{lead_name}` 生成 `{plan_rel_norm}` 架构拆解计划...")
+        boot_prompt = build_cruise_bootstrap_prompt(
+            work_dir=work_dir,
+            plan_rel=plan_rel_norm,
+            goal_text=goal_text,
+            verify_cmd=verify_cmd,
+            lead_name=lead_name,
+        )
+        boot_res = execute_worker_turn(
+            lead_name,
+            lead_profile,
+            model_override=lead_model,
+            effort_override=lead_effort,
+            work_dir=work_dir,
+            prompt=boot_prompt,
+            writable=True,
+            allow_files=[],
+            forbid_files=[],
+            resume_session=None,
+            timeout_minutes=phase_timeout,
+            is_lead=True,
+        )
+        lead_sessions += 1
+        append_ledger(
+            {
+                "at": _now_iso(),
+                "task_id": cruise_id,
+                "mode": "cruise_bootstrap",
+                "worker": lead_name,
+                "driver": lead_profile["driver"],
+                "duration_sec": boot_res["duration_sec"],
+                "usage": boot_res["usage"],
+            }
+        )
+        if not os.path.isfile(plan_full):
+            raise ForemanError(f"总控 `{lead_name}` 未按要求生成 `{plan_rel_norm}`，巡航中止。", 3)
+        with open(plan_full, encoding="utf-8") as pf:
+            if not parse_task_plan_phases(pf.read()):
+                raise ForemanError(f"`{plan_rel_norm}` 中未解析到任何 `### Phase N:` 阶段标题，巡航中止。", 3)
+        if "no_commit" not in switched:
+            if sha := _git_auto_commit_phase(work_dir, f"chore(cruise): initialize {plan_rel_norm}"):
+                commits.append(f"{sha} (init plan)")
+
+    attempts: dict[int, int] = {}
+    last_notes: dict[int, str] = {}
+    rounds_ran = 0
+
+    while rounds_ran < max_phases:
+        with open(plan_full, encoding="utf-8") as pf:
+            phases = parse_task_plan_phases(pf.read())
+        if not phases:
+            raise ForemanError(f"`{plan_rel_norm}` 中的 Phase 章节在运行中被清空，巡航中止。", 3)
+
+        target = next((p for p in phases if p["status"] == "in_progress"), None) or next(
+            (p for p in phases if p["status"] == "pending"), None
+        )
+        if target is None:
+            break
+
+        pnum = int(target["num"])
+        attempts[pnum] = attempts.get(pnum, 0) + 1
+        if attempts[pnum] > max_retries + 1:
+            print(f"=== [FOREMAN CRUISE CIRCUIT BREAKER] Cruise: {cruise_id} | Lead: {lead_name} ===")
+            print(
+                f"阶段 `{target['header']}` 连续 {max_retries + 1} 次全新总控会话仍未收敛为 complete，已触发熔断停机防烧额度。"
+            )
+            print(f"已完成阶段数: {sum(1 for p in phases if p['status'] == 'complete')} / {len(phases)}")
+            sys.exit(3)
+
+        rounds_ran += 1
+        info_log(
+            f"[CRUISE {cruise_id}] 启动全新干净总控会话 #{lead_sessions + 1} -> "
+            f"{target['header']} (第 {attempts[pnum]}/{max_retries + 1} 次尝试)..."
+        )
+        phase_prompt = build_cruise_phase_prompt(
+            work_dir=work_dir,
+            plan_rel=plan_rel_norm,
+            target_phase=target,
+            total_phases=len(phases),
+            attempt_no=attempts[pnum],
+            max_attempts=max_retries + 1,
+            verify_cmd=verify_cmd,
+            lead_name=lead_name,
+            specs_dir=specs_dir,
+            last_note=last_notes.get(pnum, ""),
+        )
+        p_res = execute_worker_turn(
+            lead_name,
+            lead_profile,
+            model_override=lead_model,
+            effort_override=lead_effort,
+            work_dir=work_dir,
+            prompt=phase_prompt,
+            writable=True,
+            allow_files=[],
+            forbid_files=[],
+            resume_session=None,
+            timeout_minutes=phase_timeout,
+            is_lead=True,
+        )
+        lead_sessions += 1
+        append_ledger(
+            {
+                "at": _now_iso(),
+                "task_id": cruise_id,
+                "mode": "cruise_phase",
+                "phase": target["header"],
+                "attempt": attempts[pnum],
+                "worker": lead_name,
+                "driver": lead_profile["driver"],
+                "duration_sec": p_res["duration_sec"],
+                "usage": p_res["usage"],
+            }
+        )
+
+        with open(plan_full, encoding="utf-8") as pf:
+            after_phases = parse_task_plan_phases(pf.read())
+        updated_target = next((p for p in after_phases if p["num"] == pnum), None)
+        if not updated_target or updated_target["status"] != "complete":
+            last_notes[pnum] = (
+                f"上一轮会话结束时 `{plan_rel_norm}` 中该阶段状态仍为 "
+                f"`{updated_target['status'] if updated_target else 'missing'}`，"
+                "请核查遗留工作并在验收通过后将其 `**Status:**` 更新为 `complete`。"
+            )
+            continue
+
+        if "verify_each" in switched and verify_cmd:
+            v_each = run_independent_verification(work_dir, verify_cmd)
+            if not v_each["passed"]:
+                with open(plan_full, encoding="utf-8") as pf:
+                    raw_plan = pf.read()
+                last_notes[pnum] = f"阶段外部独立验证 `{verify_cmd}` 失败:\n{v_each['summary']}"
+                repaired = _reopen_phase_in_plan(raw_plan, pnum)
+                with open(plan_full, "w", encoding="utf-8") as pf:
+                    pf.write(repaired)
+                continue
+
+        if "no_commit" not in switched:
+            if sha := _git_auto_commit_phase(work_dir, f"chore(cruise): complete {target['header']}"):
+                commits.append(f"{sha} ({target['header']})")
+                info_log(f"[CRUISE {cruise_id}] 已完成并自动提交阶段检查点: {sha} - {target['header']}")
+    else:
+        with open(plan_full, encoding="utf-8") as pf:
+            rem = [p for p in parse_task_plan_phases(pf.read()) if p["status"] != "complete"]
+        if rem:
+            print(f"=== [FOREMAN CRUISE LIMIT REACHED] Cruise: {cruise_id} ===")
+            print(f"已达到 `--max-phases {max_phases}` 轮次上限，尚有 {len(rem)} 个阶段未完成。")
+            sys.exit(3)
+
+    final_verify: dict[str, Any] = {"ran": False, "passed": None}
+    if verify_cmd:
+        final_verify = run_independent_verification(work_dir, verify_cmd)
+        if not final_verify["passed"]:
+            info_log(f"[CRUISE {cruise_id}] 最终回归验证未通过，拉起最后 1 次全新总控会话执行收敛修复...")
+            fix_prompt = build_cruise_final_fix_prompt(
+                work_dir=work_dir,
+                plan_rel=plan_rel_norm,
+                verify_cmd=verify_cmd,
+                verify_summary=final_verify.get("summary", ""),
+                lead_name=lead_name,
+                specs_dir=specs_dir,
+            )
+            execute_worker_turn(
+                lead_name,
+                lead_profile,
+                model_override=lead_model,
+                effort_override=lead_effort,
+                work_dir=work_dir,
+                prompt=fix_prompt,
+                writable=True,
+                allow_files=[],
+                forbid_files=[],
+                resume_session=None,
+                timeout_minutes=phase_timeout,
+                is_lead=True,
+            )
+            lead_sessions += 1
+            final_verify = run_independent_verification(work_dir, verify_cmd)
+            if final_verify["passed"] and "no_commit" not in switched:
+                if sha := _git_auto_commit_phase(work_dir, "fix(cruise): pass final verification gate"):
+                    commits.append(f"{sha} (final-verify-fix)")
+
+    with open(plan_full, encoding="utf-8") as pf:
+        final_phases = parse_task_plan_phases(pf.read())
+    done_cnt = sum(1 for p in final_phases if p["status"] == "complete")
+    total_dur = round(time.time() - started_all, 1)
+
+    print(f"=== [FOREMAN CRUISE REPORT] Cruise: {cruise_id} | Lead: {lead_name} ({lead_profile['driver']}) ===")
+    print(f"总耗时: {total_dur}s | 阶段完成度: {done_cnt} / {len(final_phases)} | 独立总控新会话数: {lead_sessions} 次（跨阶段零旧 Diff 堆积）")
+    if commits:
+        print(f"自动检查点提交 ({len(commits)} 个): " + ", ".join(commits))
+    if final_verify.get("ran"):
+        badge = "PASS" if final_verify["passed"] else "FAIL"
+        print(f"外部最终回归验收: [{badge}] cmd=`{verify_cmd}`")
+        if final_verify.get("summary"):
+            print(final_verify["summary"])
+        if not final_verify["passed"]:
+            sys.exit(3)
+
+
 COMMANDS: dict[str, Callable[[list[str]], None]] = {
     "init": cmd_init,
     "profile": cmd_profile,
@@ -3141,6 +3778,7 @@ COMMANDS: dict[str, Callable[[list[str]], None]] = {
     "worktree": cmd_worktree,
     "stats": cmd_stats,
     "wait": cmd_wait,
+    "cruise": cmd_cruise,
     "_run-job": cmd_run_job,
 }
 
@@ -3152,7 +3790,8 @@ HELP_TEXT = f"""agent-foreman {VERSION} — 轻量主从契约式 AI 调度与�
   foreman.py profile add-api <name> --protocol <openai|anthropic> --base-url <URL> --model <M> [--api-key-env VAR] [--env-file F]
   foreman.py profile add-cli <name> --driver <acp|claude|codex|agy> [--model M] [--env-file F] -- <启动命令...>
   foreman.py profile add-handoff <name> [--label 描述]    添加桌面/网页端剪贴板桥接成员（如消费级豆包客户端）
-  foreman.py profile set-default [--scout S] [--worker W] 设置默认探路斥候与施工工兵
+  foreman.py profile set-default [--scout S] [--worker W] [--fallbacks w1,w2]
+                                                          设置默认探路斥候、施工工兵与额度耗尽自动替补链
 
   foreman.py scout <dir> <问题或文件> [--to W] [--copy] [--async]
                                                           只读探路：派便宜模型摸清文件行号与调用链，省主脑上下文
@@ -3161,6 +3800,8 @@ HELP_TEXT = f"""agent-foreman {VERSION} — 轻量主从契约式 AI 调度与�
   foreman.py revise <task_id> <打回指令或文件> [--copy] [--async]
                                                           精准打回：原会话续改（默认最多 2 次，超限触发熔断提醒主脑接管）
   foreman.py wait <task_id...> [--timeout 540] [--any]    阻塞等待 --async 后台任务：等待期间零输出，交卷后一次性返回审计报告（超时退出码 124）
+  foreman.py cruise <dir> [目标或文件] [--lead codex] [--verify "pytest -q"] [--async]
+                                                          无人巡航：按 task_plan.md 每阶段拉起全新干净总控会话接力派单，彻底防长任务上下文爆炸
   foreman.py apply <task_id> [--from-clipboard | --reply-file F]
                                                           补丁回填：解析豆包等网页/桌面端回复的代码块落盘并跑完整验收
   foreman.py worktree <list | accept <id> | discard <id>> 管理 `--worktree` 独立沙箱的合入与销毁

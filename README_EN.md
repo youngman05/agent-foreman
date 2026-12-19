@@ -58,7 +58,7 @@ python3 foreman.py profile add-api ds-flash \
   --model deepseek-v4.1-flash \
   --api-key-env RELAY_API_KEY
 
-python3 foreman.py profile set-default --worker ds-flash
+python3 foreman.py profile set-default --worker ds-flash --fallbacks gemini
 ```
 
 ---
@@ -77,6 +77,9 @@ python3 foreman.py revise <task_id> "Keep auth.py intact; handle empty token hea
 
 # 3b. Silent blocking wait for --async jobs (zero output while running, emits full audit report on completion)
 python3 foreman.py wait <task_id...> [--timeout 540] [--any]
+
+# 3c. Unmanned multi-phase cruise runner (1 Phase = 1 fresh Lead Foreman session via task_plan.md, zero context bloat)
+python3 foreman.py cruise ./project ./goal.md --lead codex --verify "pytest -q" [--async]
 
 # 4. Apply reply from GUI/Web chat models (handoff driver)
 python3 foreman.py apply <task_id> --from-clipboard

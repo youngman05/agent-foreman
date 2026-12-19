@@ -160,7 +160,7 @@ python foreman.py profile list
 python foreman.py profile add-api <name> --protocol <openai|anthropic> --base-url <URL> --model <M> [--api-key-env VAR] [--env-file F]
 python foreman.py profile add-cli <name> --driver <acp|claude|codex|agy> [--model M] [--effort E] [--env-file F] -- <cmd...>
 python foreman.py profile add-handoff <name> [--label 描述]
-python foreman.py profile set-default [--scout S] [--worker W]
+python foreman.py profile set-default [--scout S] [--worker W] [--fallbacks w1,w2]
 
 # 1. 只读探路（物理隐藏/拒绝写权限 + 事后快照校验；加 --async 可后台运行）
 python foreman.py scout <项目目录> "<探路问题或文件>" [--to <成员>] [--copy] [--async]
@@ -175,6 +175,9 @@ python foreman.py revise <task_id> "<修改意见或文件>" [--verify "pytest -
 
 # 3b. 静默阻塞等待后台任务（等待期间零输出防主脑轮询烧额度，交卷后一次性输出完整审计报告）
 python foreman.py wait <task_id...> [--timeout 540] [--any]
+
+# 3c. 超长项目无人值守巡航（按 task_plan.md 每阶段拉起全新干净总控会话接力派单 + 自动检查点提交 + 总回归门禁）
+python foreman.py cruise <项目目录> [总体目标文本或需求文件] [--lead codex] [--verify "pytest -q"] [--max-phases 30] [--async]
 
 # 4. 网页/桌面端回复补丁回填与验收
 python foreman.py apply <task_id> [--from-clipboard | --reply-file <文件路径>]
