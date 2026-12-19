@@ -1,0 +1,38 @@
+{
+  "defaults": {
+    "scout": "gemini",
+    "worker": "ds-flash-api"
+  },
+  "profiles": {
+    "ds-flash-api": {
+      "driver": "api",
+      "protocol": "openai",
+      "base_url": "https://your-api-relay.example.com/v1",
+      "model": "deepseek-v4.1-flash",
+      "api_key_env": "RELAY_API_KEY",
+      "max_steps": 25,
+      "label": "DeepSeek V4.1 Flash (原生零依赖 API 工兵，~600 Token 极低固定税)"
+    },
+    "gemini": {
+      "driver": "acp",
+      "cmd": ["gemini", "--acp"],
+      "label": "Gemini CLI (复用本机 Google 账号 OAuth 登录态，免 API Key)"
+    },
+    "claude-relay-cheap": {
+      "driver": "claude",
+      "cmd": ["claude"],
+      "model": "deepseek-v4.1-flash",
+      "env_file": "~/.config/agent-foreman/cheap-relay.env",
+      "label": "Claude Code CLI 挂载独立中转配置"
+    },
+    "codex-relay": {
+      "driver": "codex",
+      "cmd": ["codex"],
+      "label": "Codex CLI (API 中转站)"
+    },
+    "doubao-handoff": {
+      "driver": "handoff",
+      "label": "豆包桌面/网页客户端 (Kimi 3.1 Pro / DeepSeek — 剪贴板工单与补丁回填桥接)"
+    }
+  }
+}

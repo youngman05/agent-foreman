@@ -1,0 +1,94 @@
+[
+  {
+    "id": "gemini",
+    "label": "Gemini CLI (Google Account OAuth / ACP)",
+    "driver": "acp",
+    "find": ["gemini"],
+    "args": ["--acp"],
+    "auth_mode": "account"
+  },
+  {
+    "id": "opencode",
+    "label": "OpenCode (Multi-Provider CLI / ACP)",
+    "driver": "acp",
+    "find": ["opencode"],
+    "args": ["acp"],
+    "auth_mode": "hybrid"
+  },
+  {
+    "id": "claude",
+    "label": "Claude Code CLI (Anthropic / API Relay)",
+    "driver": "claude",
+    "find": ["claude"],
+    "paths": [
+      "~/.claude/local/claude",
+      "~/.local/bin/claude.exe",
+      "~/AppData/Roaming/npm/claude.cmd",
+      "~/AppData/Roaming/Claude/claude-code/*/*/claude.exe"
+    ],
+    "auth_mode": "hybrid"
+  },
+  {
+    "id": "codex",
+    "label": "Codex CLI (OpenAI / API Relay)",
+    "driver": "codex",
+    "find": ["codex"],
+    "paths": [
+      "/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex",
+      "~/AppData/Roaming/npm/codex.cmd"
+    ],
+    "auth_mode": "hybrid"
+  },
+  {
+    "id": "antigravity",
+    "label": "Antigravity CLI (Google Account)",
+    "driver": "agy",
+    "find": ["agy"],
+    "paths": [
+      "~/AppData/Local/Programs/Antigravity/resources/app/bin/agy.cmd",
+      "~/AppData/Local/Programs/antigravity/resources/app/bin/agy.cmd",
+      "~/.local/bin/agy.exe"
+    ],
+    "auth_mode": "account"
+  },
+  {
+    "id": "kimi",
+    "label": "Kimi Code CLI (Moonshot K3.1 / ACP)",
+    "driver": "acp",
+    "find": ["kimi"],
+    "args": ["acp"],
+    "auth_mode": "account"
+  },
+  {
+    "id": "dsh",
+    "label": "DeepSeek Harness (DeepSeek V4.1 / ACP)",
+    "driver": "acp",
+    "find": ["dsh"],
+    "args": ["--profile", "acp"],
+    "auth_mode": "hybrid"
+  },
+  {
+    "id": "qwen",
+    "label": "Qwen Code CLI (Alibaba / ACP)",
+    "driver": "acp",
+    "find": ["qwen"],
+    "args": ["--acp"],
+    "auth_mode": "account"
+  },
+  {
+    "id": "codebuddy",
+    "label": "CodeBuddy CLI (Tencent / ACP)",
+    "driver": "acp",
+    "find": ["codebuddy", "cbc"],
+    "args": ["--acp"],
+    "auth_mode": "account"
+  },
+  {
+    "id": "minimax",
+    "label": "MiniMax Code CLI (ACP)",
+    "driver": "acp",
+    "find": ["mcode"],
+    "args": ["acp"],
+    "auth_mode": "account"
+  }
+]

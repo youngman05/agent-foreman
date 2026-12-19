@@ -1,0 +1,570 @@
+#!/usr/bin/env python3
+"""Comprehensive unit & integration test suite for agent-foreman (zero network required)."""
+from __future__ import annotations
+
+import http.server
+import json
+import os
+import shutil
+import socketserver
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+from typing import Any
+
+ROOT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+sys.path.insert(0, ROOT)
+import foreman  # noqa: E402
+
+FOREMAN_PY = os.path.join(ROOT, "foreman.py")
+
+
+class _MockLLMServer:
+    """In-process mock HTTP server supporting both OpenAI and Anthropic tool-calling protocols."""
+
+    def __init__(self) -> None:
+        self.requests: list[dict[str, Any]] = []
+        self.scripted_responses: list[dict[str, Any]] = []
+        self._httpd: socketserver.TCPServer | None = None
+        self._thread: threading.Thread | None = None
+        self.base_url = ""
+
+    def start(self) -> str:
+        parent = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self) -> None:  # noqa: N802
+                length = int(self.headers.get("Content-Length", "0"))
+                raw = self.rfile.read(length).decode("utf-8")
+                body = json.loads(raw)
+                parent.requests.append({"path": self.path, "headers": dict(self.headers), "body": body})
+                if parent.scripted_responses:
+                    reply = parent.scripted_responses.pop(0)
+                else:
+                    reply = {
+                        "choices": [{"message": {"role": "assistant", "content": "Default mock done."}}],
+                        "usage": {"prompt_tokens": 100, "completion_tokens": 20},
+                    }
+                encoded = json.dumps(reply, ensure_ascii=False).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(encoded)))
+                self.end_headers()
+                self.wfile.write(encoded)
+
+            def log_message(self, fmt: str, *args: Any) -> None:
+                return
+
+        self._httpd = socketserver.ThreadingTCPServer(("127.0.0.1", 0), Handler)
+        port = self._httpd.server_address[1]
+        self.base_url = f"http://127.0.0.1:{port}/v1"
+        self._thread = threading.Thread(target=self._httpd.serve_forever, daemon=True)
+        self._thread.start()
+        return self.base_url
+
+    def stop(self) -> None:
+        if self._httpd is not None:
+            self._httpd.shutdown()
+            self._httpd.server_close()
+
+
+MOCK_ACP_AGENT_CODE = r'''import json, os, sys
+for stream in (sys.stdin, sys.stdout):
+    if hasattr(stream, "reconfigure"):
+        stream.reconfigure(encoding="utf-8")
+
+sessions = {}
+for line in sys.stdin:
+    if not line.strip():
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method")
+    params = msg.get("params") or {}
+    if method == "initialize":
+        resp = {
+            "jsonrpc": "2.0",
+            "id": mid,
+            "result": {
+                "protocolVersion": 1,
+                "agentCapabilities": {"sessionCapabilities": {"resume": {}}},
+            },
+        }
+        sys.stdout.write(json.dumps(resp) + "\n")
+        sys.stdout.flush()
+    elif method == "session/new":
+        sid = "acp-sess-1"
+        sessions[sid] = params.get("cwd", ".")
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": sid}}) + "\n")
+        sys.stdout.flush()
+    elif method == "session/resume":
+        sid = params.get("sessionId", "acp-sess-1")
+        sessions[sid] = params.get("cwd", ".")
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": sid}}) + "\n")
+        sys.stdout.flush()
+    elif method == "session/prompt":
+        sid = params.get("sessionId", "acp-sess-1")
+        cwd = sessions.get(sid, ".")
+        text = (params.get("prompt") or [{}])[0].get("text", "")
+        # Ask permission for edit
+        sys.stdout.write(json.dumps({
+            "jsonrpc": "2.0",
+            "id": 900,
+            "method": "session/request_permission",
+            "params": {
+                "toolCall": {"kind": "edit", "title": "edit app.py"},
+                "options": [{"kind": "allow_once", "optionId": "opt-allow"}],
+            },
+        }) + "\n")
+        sys.stdout.flush()
+        perm_line = sys.stdin.readline()
+        perm_msg = json.loads(perm_line) if perm_line.strip() else {}
+        outcome = ((perm_msg.get("result") or {}).get("outcome") or {}).get("outcome")
+
+        sys.stdout.write(json.dumps({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {"update": {"sessionUpdate": "tool_call", "kind": "edit", "title": "edit app.py"}},
+        }) + "\n")
+
+        if outcome == "selected":
+            val = "2" if "修正" in text or "fix-to-2" in text else "1"
+            with open(os.path.join(cwd, "app.py"), "w", encoding="utf-8") as f:
+                f.write(f"VALUE = {val}\n")
+            reply_txt = f"Updated VALUE to {val}"
+        else:
+            reply_txt = "Readonly scout report: permission to edit was denied as expected."
+
+        sys.stdout.write(json.dumps({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {"update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": reply_txt}}},
+        }) + "\n")
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}}) + "\n")
+        sys.stdout.flush()
+'''
+
+
+class ForemanTestCase(unittest.TestCase):
+    def setUp(self) -> None:
+        self.temp_root = tempfile.mkdtemp(prefix="foreman-ut-")
+        self.home_dir = os.path.join(self.temp_root, "home")
+        self.proj_dir = os.path.join(self.temp_root, "project")
+        os.makedirs(self.home_dir, exist_ok=True)
+        os.makedirs(self.proj_dir, exist_ok=True)
+        self.base_env = dict(os.environ)
+        self.base_env["AGENT_FOREMAN_HOME"] = self.home_dir
+        self.base_env["PYTHONUTF8"] = "1"
+        self.base_env["PYTHONIOENCODING"] = "utf-8"
+        self.base_env.pop(foreman.RECURSION_GUARD_ENV, None)
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.temp_root, ignore_errors=True)
+
+    def run_cli(self, *args: str, extra_env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+        env = dict(self.base_env)
+        if extra_env:
+            env.update(extra_env)
+        return subprocess.run(
+            [sys.executable, FOREMAN_PY, *args],
+            cwd=self.proj_dir,
+            env=env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=60,
+        )
+
+    def init_git_repo(self) -> None:
+        subprocess.run(["git", "init", "-b", "main"], cwd=self.proj_dir, check=True, capture_output=True)
+        subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=self.proj_dir, check=True, capture_output=True)
+        subprocess.run(["git", "config", "user.name", "Tester"], cwd=self.proj_dir, check=True, capture_output=True)
+        with open(os.path.join(self.proj_dir, "calc.py"), "w", encoding="utf-8") as f:
+            f.write("def add(a, b):\n    return a + b\n")
+        with open(os.path.join(self.proj_dir, "secret.cfg"), "w", encoding="utf-8") as f:
+            f.write("DO_NOT_TOUCH=1\n")
+        subprocess.run(["git", "add", "."], cwd=self.proj_dir, check=True, capture_output=True)
+        subprocess.run(["git", "commit", "-m", "initial"], cwd=self.proj_dir, check=True, capture_output=True)
+
+    def test_01_spec_parser_and_path_traversal_guard(self) -> None:
+        spec = """
+        - Allow-Files: src/a.py, tests/test_a.py
+        - 严禁修改: config/prod.yaml
+        - 验证命令: `python -m unittest -q`
+        ## 目标
+        测试解析器并避免踩坑。
+        """
+        meta = foreman.extract_spec_metadata(spec)
+        self.assertEqual(meta["allow_files"], ["src/a.py", "tests/test_a.py"])
+        self.assertEqual(meta["forbid_files"], ["config/prod.yaml"])
+        self.assertEqual(meta["verify_cmd"], "python -m unittest -q")
+
+        with self.assertRaises(foreman.ForemanError):
+            foreman.safe_resolve_in_workspace(self.proj_dir, "../outside.txt")
+
+    def test_02_recursion_guard_blocks_nested_worker(self) -> None:
+        res = self.run_cli("stats", extra_env={foreman.RECURSION_GUARD_ENV: "1"})
+        self.assertEqual(res.returncode, 5)
+        self.assertIn("严禁递归", res.stderr)
+
+    def test_03_native_openai_api_driver_scout_dispatch_revise_and_circuit_breaker(self) -> None:
+        self.init_git_repo()
+        server = _MockLLMServer()
+        base_url = server.start()
+        try:
+            res = self.run_cli(
+                "profile",
+                "add-api",
+                "ds-flash",
+                "--protocol",
+                "openai",
+                "--base-url",
+                base_url,
+                "--model",
+                "deepseek-v4.1-flash",
+                "--api-key-env",
+                "TEST_RELAY_KEY",
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.run_cli("profile", "set-default", "--scout", "ds-flash", "--worker", "ds-flash")
+
+            # 1) Scout mode: verify write tools are physically omitted from OpenAI tools schema
+            server.scripted_responses = [
+                {
+                    "choices": [
+                        {
+                            "message": {
+                                "role": "assistant",
+                                "content": "",
+                                "tool_calls": [
+                                    {
+                                        "id": "call_1",
+                                        "type": "function",
+                                        "function": {"name": "read_file", "arguments": json.dumps({"path": "calc.py"})},
+                                    }
+                                ],
+                            }
+                        }
+                    ],
+                    "usage": {"prompt_tokens": 210, "completion_tokens": 25},
+                },
+                {
+                    "choices": [{"message": {"role": "assistant", "content": "calc.py:1-2 定义了 add(a, b)。"}}],
+                    "usage": {"prompt_tokens": 260, "completion_tokens": 30, "prompt_tokens_details": {"cached_tokens": 180}},
+                },
+            ]
+            scout_res = self.run_cli("scout", self.proj_dir, "查看 calc.py 结构", extra_env={"TEST_RELAY_KEY": "dummy-key"})
+            self.assertEqual(scout_res.returncode, 0, scout_res.stderr)
+            self.assertIn("calc.py:1-2", scout_res.stdout)
+            sent_tools = [t["function"]["name"] for t in server.requests[0]["body"]["tools"]]
+            self.assertEqual(sent_tools, ["list_files", "search_text", "read_file"])
+
+            # 2) Dispatch mode: test physical boundary block on forbidden file + valid edit + independent verify
+            server.scripted_responses = [
+                # First tries to touch secret.cfg (should be blocked by tool boundary guard!), then edits calc.py
+                {
+                    "choices": [
+                        {
+                            "message": {
+                                "role": "assistant",
+                                "content": "",
+                                "tool_calls": [
+                                    {
+                                        "id": "c_bad",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "write_file",
+                                            "arguments": json.dumps({"path": "secret.cfg", "content": "HACKED"}),
+                                        },
+                                    },
+                                    {
+                                        "id": "c_good",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "edit_file",
+                                            "arguments": json.dumps(
+                                                {
+                                                    "path": "calc.py",
+                                                    "old_text": "def add(a, b):\n    return a + b",
+                                                    "new_text": "def add(a, b):\n    return a + b\n\ndef mul(a, b):\n    return a - b",
+                                                }
+                                            ),
+                                        },
+                                    },
+                                ],
+                            }
+                        }
+                    ],
+                    "usage": {"prompt_tokens": 400, "completion_tokens": 80},
+                },
+                {
+                    "choices": [{"message": {"role": "assistant", "content": "状态：完成\n已添加 mul 函数"}}],
+                    "usage": {"prompt_tokens": 500, "completion_tokens": 30},
+                },
+            ]
+            spec_text = (
+                "Allow-Files: calc.py\n"
+                "Forbid-Files: secret.cfg\n"
+                f'Verify-Cmd: "{sys.executable}" -c "import calc; assert calc.mul(3, 4) == 12"\n'
+                "## 目标\n在 calc.py 实现 mul(a, b) 乘法；注意不要写错运算符。\n"
+            )
+            disp_res = self.run_cli(
+                "dispatch", self.proj_dir, spec_text, "--max-revise", "1", extra_env={"TEST_RELAY_KEY": "dummy-key"}
+            )
+            # Verification fails (exit 3) because mock wrote `a - b` instead of `a * b`!
+            self.assertEqual(disp_res.returncode, 3)
+            self.assertIn("[FAIL]", disp_res.stdout)
+            self.assertIn("+def mul(a, b):", disp_res.stdout)
+            # Ensure secret.cfg was untouched thanks to physical boundary guard
+            with open(os.path.join(self.proj_dir, "secret.cfg"), encoding="utf-8") as f:
+                self.assertEqual(f.read(), "DO_NOT_TOUCH=1\n")
+
+            # Extract task_id from report
+            m_tid = foreman.re.search(r"Task:\s*(t-[a-zA-Z0-9-]+)", disp_res.stdout)
+            self.assertIsNotNone(m_tid)
+            task_id = m_tid.group(1)  # type: ignore[union-attr]
+
+            # 3) Revise round 1: fixes `a - b` -> `a * b` on dirty workspace and passes independent verification!
+            server.scripted_responses = [
+                {
+                    "choices": [
+                        {
+                            "message": {
+                                "role": "assistant",
+                                "content": "",
+                                "tool_calls": [
+                                    {
+                                        "id": "c_fix",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "edit_file",
+                                            "arguments": json.dumps(
+                                                {
+                                                    "path": "calc.py",
+                                                    "old_text": "def mul(a, b):\n    return a - b",
+                                                    "new_text": "def mul(a, b):\n    return a * b",
+                                                }
+                                            ),
+                                        },
+                                    }
+                                ],
+                            }
+                        }
+                    ],
+                    "usage": {"prompt_tokens": 620, "completion_tokens": 45},
+                },
+                {
+                    "choices": [{"message": {"role": "assistant", "content": "已修正运算符为乘法"}}],
+                    "usage": {"prompt_tokens": 680, "completion_tokens": 20},
+                },
+            ]
+            rev_res = self.run_cli(
+                "revise", task_id, "calc.py 中 mul 写成了减法，请改为 a * b，保留 add 不变", extra_env={"TEST_RELAY_KEY": "dummy-key"}
+            )
+            self.assertEqual(rev_res.returncode, 0, rev_res.stdout + "\n" + rev_res.stderr)
+            self.assertIn("[PASS]", rev_res.stdout)
+
+            # 4) Revise round 2 exceeds max_revise=1 -> Circuit Breaker triggers!
+            cb_res = self.run_cli("revise", task_id, "再改一次", extra_env={"TEST_RELAY_KEY": "dummy-key"})
+            self.assertEqual(cb_res.returncode, 1)
+            self.assertIn("熔断保护触发", cb_res.stderr)
+
+            # 5) Stats ledger check
+            st_res = self.run_cli("stats")
+            self.assertEqual(st_res.returncode, 0)
+            self.assertIn("累计调度轮次:   3 次", st_res.stdout)
+            self.assertIn("隔离工兵工具步: 4 步", st_res.stdout)
+        finally:
+            server.stop()
+
+    def test_04_native_anthropic_protocol_driver(self) -> None:
+        self.init_git_repo()
+        server = _MockLLMServer()
+        base_url = server.start()
+        try:
+            self.run_cli(
+                "profile",
+                "add-api",
+                "ark-coding",
+                "--protocol",
+                "anthropic",
+                "--base-url",
+                base_url,
+                "--model",
+                "kimi-k3.1-pro",
+                "--api-key-env",
+                "ARK_KEY",
+            )
+            server.scripted_responses = [
+                {
+                    "content": [
+                        {
+                            "type": "tool_use",
+                            "id": "tu_1",
+                            "name": "write_file",
+                            "input": {"path": "hello.py", "content": "MSG = 'ok'\n"},
+                        }
+                    ],
+                    "usage": {"input_tokens": 300, "output_tokens": 40, "cache_read_input_tokens": 100},
+                },
+                {
+                    "content": [{"type": "text", "text": "Created hello.py"}],
+                    "usage": {"input_tokens": 350, "output_tokens": 15, "cache_read_input_tokens": 250},
+                },
+            ]
+            res = self.run_cli(
+                "dispatch",
+                self.proj_dir,
+                "新建 hello.py 写入 MSG = 'ok'，注意不要引入外部库",
+                "--to",
+                "ark-coding",
+                "--allow",
+                "hello.py",
+                extra_env={"ARK_KEY": "ark-dummy"},
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertIn("[NEW] hello.py", res.stdout)
+            self.assertTrue(os.path.isfile(os.path.join(self.proj_dir, "hello.py")))
+        finally:
+            server.stop()
+
+    def test_05_acp_account_driver_readonly_denial_and_resume(self) -> None:
+        self.init_git_repo()
+        mock_acp_script = os.path.join(self.temp_root, "mock_acp.py")
+        with open(mock_acp_script, "w", encoding="utf-8") as f:
+            f.write(MOCK_ACP_AGENT_CODE)
+
+        add_res = self.run_cli(
+            "profile", "add-cli", "mock-gemini", "--driver", "acp", "--", sys.executable, mock_acp_script
+        )
+        self.assertEqual(add_res.returncode, 0, add_res.stderr)
+
+        # Scout mode MUST deny edit permission request from ACP agent
+        scout_res = self.run_cli("scout", self.proj_dir, "check repo", "--to", "mock-gemini")
+        self.assertEqual(scout_res.returncode, 0, scout_res.stderr)
+        self.assertIn("permission to edit was denied", scout_res.stdout)
+        self.assertFalse(os.path.exists(os.path.join(self.proj_dir, "app.py")))
+
+        # Dispatch mode grants edit permission and records session_id, then revise resumes it
+        disp_res = self.run_cli(
+            "dispatch",
+            self.proj_dir,
+            "Allow-Files: app.py\n新建 app.py 设置 VALUE，注意避免编码错误",
+            "--to",
+            "mock-gemini",
+        )
+        self.assertEqual(disp_res.returncode, 0, disp_res.stderr)
+        with open(os.path.join(self.proj_dir, "app.py"), encoding="utf-8") as f:
+            self.assertEqual(f.read().strip(), "VALUE = 1")
+
+        m_tid = foreman.re.search(r"Task:\s*(t-[a-zA-Z0-9-]+)", disp_res.stdout)
+        tid = m_tid.group(1)  # type: ignore[union-attr]
+
+        rev_res = self.run_cli("revise", tid, "请把 VALUE 修正为 2 (fix-to-2)")
+        self.assertEqual(rev_res.returncode, 0, rev_res.stderr)
+        with open(os.path.join(self.proj_dir, "app.py"), encoding="utf-8") as f:
+            self.assertEqual(f.read().strip(), "VALUE = 2")
+
+    def test_06_handoff_bridge_for_doubao_desktop_workflow(self) -> None:
+        self.init_git_repo()
+        self.run_cli("profile", "add-handoff", "doubao", "--label", "豆包桌面客户端 (Kimi 3.1 Pro)")
+        spec = (
+            "Allow-Files: calc.py, test_calc.py\n"
+            "Forbid-Files: secret.cfg\n"
+            f'Verify-Cmd: "{sys.executable}" -m unittest test_calc.py\n'
+            "## 目标\n在 calc.py 新增 sub(a, b) 并新建 test_calc.py 单测；注意保持 add 不变。\n"
+        )
+        disp_res = self.run_cli("dispatch", self.proj_dir, spec, "--to", "doubao")
+        self.assertEqual(disp_res.returncode, 0, disp_res.stderr)
+        m_tid = foreman.re.search(r"Task ID:\s*(t-[a-zA-Z0-9-]+)", disp_res.stdout)
+        self.assertIsNotNone(m_tid)
+        tid = m_tid.group(1)  # type: ignore[union-attr]
+
+        with open(os.path.join(self.home_dir, "tasks", f"{tid}.json"), encoding="utf-8") as f:
+            task_info = json.load(f)
+        with open(task_info["handoff_packet"], encoding="utf-8") as f:
+            pkt = f.read()
+        # Packet must automatically embed existing calc.py content so GUI chat model has exact lines
+        self.assertIn("def add(a, b):", pkt)
+
+        # Simulate copying Doubao's reply containing EDIT + FILE blocks
+        doubao_reply = """已按要求完成修改：
+<<<EDIT: calc.py>>>
+<<<SEARCH>>>
+def add(a, b):
+    return a + b
+<<<REPLACE>>>
+def add(a, b):
+    return a + b
+
+
+def sub(a, b):
+    return a - b
+<<<END_EDIT>>>
+
+<<<FILE: test_calc.py>>>
+import unittest
+import calc
+
+class TestCalc(unittest.TestCase):
+    def test_sub(self):
+        self.assertEqual(calc.sub(10, 4), 6)
+
+if __name__ == "__main__":
+    unittest.main()
+<<<END_FILE>>>
+"""
+        reply_path = os.path.join(self.temp_root, "doubao_reply.md")
+        with open(reply_path, "w", encoding="utf-8") as f:
+            f.write(doubao_reply)
+
+        apply_res = self.run_cli("apply", tid, "--reply-file", reply_path)
+        self.assertEqual(apply_res.returncode, 0, apply_res.stdout + "\n" + apply_res.stderr)
+        self.assertIn("[PASS]", apply_res.stdout)
+        self.assertIn("[NEW] test_calc.py", apply_res.stdout)
+        self.assertIn("[MOD] calc.py", apply_res.stdout)
+
+    def test_07_worktree_isolation_accept_and_discard(self) -> None:
+        self.init_git_repo()
+        # Make origin workspace intentionally dirty to ensure --worktree isolates cleanly without blocking!
+        with open(os.path.join(self.proj_dir, "local_wip.txt"), "w", encoding="utf-8") as f:
+            f.write("main agent work in progress\n")
+
+        # Dirty check without --worktree must block
+        self.run_cli("profile", "add-handoff", "doubao")
+        dirty_block = self.run_cli("dispatch", self.proj_dir, "Allow-Files: calc.py\n测试脏目录拦截，禁止误操作", "--to", "doubao")
+        self.assertEqual(dirty_block.returncode, 1)
+        self.assertIn("存在未提交改动", dirty_block.stderr)
+
+        # With --worktree, dispatch succeeds cleanly inside isolated worktree
+        wt_disp = self.run_cli(
+            "dispatch",
+            self.proj_dir,
+            "Allow-Files: feature.py\n新建 feature.py，注意编码规范",
+            "--to",
+            "doubao",
+            "--worktree",
+        )
+        self.assertEqual(wt_disp.returncode, 0, wt_disp.stderr)
+        tid = foreman.re.search(r"Task ID:\s*(t-[a-zA-Z0-9-]+)", wt_disp.stdout).group(1)  # type: ignore[union-attr]
+
+        reply_file = os.path.join(self.temp_root, "wt_reply.md")
+        with open(reply_file, "w", encoding="utf-8") as f:
+            f.write("<<<FILE: feature.py>>>\nFEATURE_ENABLED = True\n<<<END_FILE>>>\n")
+        self.assertEqual(self.run_cli("apply", tid, "--reply-file", reply_file).returncode, 0)
+
+        # Origin must still NOT have feature.py before accept
+        self.assertFalse(os.path.exists(os.path.join(self.proj_dir, "feature.py")))
+
+        # Accept merges changes cleanly back into origin while keeping local_wip.txt intact
+        acc_res = self.run_cli("worktree", "accept", tid)
+        self.assertEqual(acc_res.returncode, 0, acc_res.stderr)
+        self.assertTrue(os.path.isfile(os.path.join(self.proj_dir, "feature.py")))
+        self.assertTrue(os.path.isfile(os.path.join(self.proj_dir, "local_wip.txt")))
+
+
+if __name__ == "__main__":
+    unittest.main()

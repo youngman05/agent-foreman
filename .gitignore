@@ -1,0 +1,20 @@
+# Byte-compiled / optimized / DLL files
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Virtual environments
+.venv/
+venv/
+ENV/
+
+# Local runtime & temporary artifacts
+.foreman-worktrees/
+.foreman-state/
+*.env
+.env.*
+!.env.example
+
+# OS metadata
+.DS_Store
+Thumbs.db
