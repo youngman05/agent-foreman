@@ -237,16 +237,17 @@ def load_config(required: bool = True) -> dict[str, Any]:
             raise ForemanError(f"配置文件读取失败 ({path}): {err}", 1)
         if not isinstance(data, dict) or not isinstance(data.get("profiles"), dict):
             raise ForemanError(f"配置文件结构非法 ({path})，缺少 profiles 对象", 1)
-        data.setdefault("defaults", {"scout": "", "worker": "", "fallbacks": [], "consultant": ""})
+        data.setdefault("defaults", {"scout": "", "worker": "", "fallbacks": [], "consultant": "", "consultant_fallbacks": []})
         data["defaults"].setdefault("fallbacks", [])
         data["defaults"].setdefault("consultant", "")
+        data["defaults"].setdefault("consultant_fallbacks", [])
         return data
     if required:
         raise ForemanError(
             f"尚未初始化配置 ({path} 不存在)。请先运行 `python foreman.py init` 自动扫描本机工具或添加成员。",
             4,
         )
-    return {"defaults": {"scout": "", "worker": "", "fallbacks": [], "consultant": ""}, "profiles": {}}
+    return {"defaults": {"scout": "", "worker": "", "fallbacks": [], "consultant": "", "consultant_fallbacks": []}, "profiles": {}}
 
 
 def save_config(cfg: dict[str, Any]) -> None:
@@ -2449,10 +2450,13 @@ def cmd_profile(args: list[str]) -> None:
         fb_list = cfg["defaults"].get("fallbacks") or []
         fb_disp = ",".join(fb_list) if fb_list else "未设"
         cons_disp = cfg["defaults"].get("consultant") or "自动(跨家族)"
+        cfb_list = cfg["defaults"].get("consultant_fallbacks") or []
+        cfb_disp = f" -> {','.join(cfb_list)}" if cfb_list else ""
         print(f"配置文件: {config_path()}")
         print(
             f"默认安排: scout={cfg['defaults'].get('scout') or '未设'}, "
-            f"worker={cfg['defaults'].get('worker') or '未设'}, fallbacks={fb_disp}, consultant={cons_disp}\n"
+            f"worker={cfg['defaults'].get('worker') or '未设'}, fallbacks={fb_disp}, "
+            f"consultant={cons_disp}{cfb_disp}\n"
         )
         for name, p in cfg["profiles"].items():
             self_mark = " (当前主控)" if name == me else ""
@@ -2554,10 +2558,11 @@ def cmd_profile(args: list[str]) -> None:
         return
 
     if sub == "set-default":
-        opts = pop_options(args, "--scout", "--worker", "--fallbacks", "--consultant")
+        opts = pop_options(args, "--scout", "--worker", "--fallbacks", "--consultant", "--consultant-fallbacks")
         if args or not opts:
             raise ForemanError(
-                "用法: profile set-default [--scout <成员>] [--worker <成员>] [--fallbacks w1,w2] [--consultant <顾问|none>]",
+                "用法: profile set-default [--scout <成员>] [--worker <成员>] [--fallbacks w1,w2] "
+                "[--consultant <顾问|none>] [--consultant-fallbacks c1,c2|none]",
                 1,
             )
         with state_lock():
@@ -2590,12 +2595,26 @@ def cmd_profile(args: list[str]) -> None:
                     if cfg["profiles"][raw_c].get("driver") == "handoff":
                         raise ForemanError(f"剪贴板成员 `{raw_c}` 需要人工介入，不能设为自动第二大脑顾问", 1)
                     cfg["defaults"]["consultant"] = raw_c
+            if "consultant_fallbacks" in opts:
+                raw_cf = opts["consultant_fallbacks"].strip()
+                if not raw_cf or raw_cf.lower() in ("none", "clear", "-"):
+                    cfg["defaults"]["consultant_fallbacks"] = []
+                else:
+                    cf_names = [x.strip() for x in raw_cf.split(",") if x.strip()]
+                    for fn in cf_names:
+                        if fn not in cfg["profiles"]:
+                            raise ForemanError(f"第二大脑替补成员不存在: {fn}", 1)
+                        if cfg["profiles"][fn].get("driver") == "handoff":
+                            raise ForemanError(f"剪贴板成员 `{fn}` 需要人工介入，不能设为自动第二大脑替补", 1)
+                    cfg["defaults"]["consultant_fallbacks"] = list(dict.fromkeys(cf_names))
             save_config(cfg)
         fb_str = ",".join(cfg["defaults"].get("fallbacks") or []) or "未设"
         cons_str = cfg["defaults"].get("consultant") or "自动(跨家族)"
+        cfb_str = ",".join(cfg["defaults"].get("consultant_fallbacks") or [])
+        cons_full = f"{cons_str} -> {cfb_str}" if cfb_str else cons_str
         print(
             f"默认配置已更新: scout={cfg['defaults'].get('scout')}, "
-            f"worker={cfg['defaults'].get('worker')}, fallbacks={fb_str}, consultant={cons_str}"
+            f"worker={cfg['defaults'].get('worker')}, fallbacks={fb_str}, consultant={cons_full}"
         )
         return
 
@@ -3545,6 +3564,25 @@ def select_consultant(
     return None
 
 
+def select_consultant_chain(
+    cfg: dict[str, Any],
+    explicit: Optional[str],
+    primary_name: str,
+) -> list[tuple[str, dict[str, Any]]]:
+    profiles = cfg["profiles"]
+    chain: list[tuple[str, dict[str, Any]]] = []
+    seen: set[str] = set()
+    first = select_consultant(cfg, explicit, primary_name)
+    if first is not None:
+        chain.append(first)
+        seen.add(first[0])
+    for fb in (cfg.get("defaults") or {}).get("consultant_fallbacks") or []:
+        if fb in profiles and fb not in seen and fb != primary_name and profiles[fb].get("driver") != "handoff":
+            chain.append((fb, profiles[fb]))
+            seen.add(fb)
+    return chain
+
+
 def _collect_blind_repo_facts(work_dir: str, *, include_diff: bool = False) -> str:
     git_base = ["git", "-C", work_dir]
     if subprocess.run(git_base + ["rev-parse", "--is-inside-work-tree"], capture_output=True).returncode != 0:
@@ -3638,6 +3676,42 @@ def run_blind_consult(
     return {"consultant": consultant_name, "answer": answer, "report_file": report_file, "duration_sec": res["duration_sec"]}
 
 
+def run_blind_consult_chain(
+    candidates: list[tuple[str, dict[str, Any]]],
+    *,
+    work_dir: str,
+    reason: str,
+    facts: str,
+    task_id: str,
+    specs_dir: str = "",
+    tag: str = "consult",
+    timeout_minutes: float = 8.0,
+) -> Optional[dict[str, Any]]:
+    if not candidates:
+        return None
+    for idx, (c_name, c_prof) in enumerate(candidates):
+        res = run_blind_consult(
+            consultant_name=c_name,
+            consultant_profile=c_prof,
+            work_dir=work_dir,
+            reason=reason,
+            facts=facts,
+            task_id=task_id,
+            specs_dir=specs_dir,
+            tag=tag,
+            timeout_minutes=timeout_minutes,
+        )
+        if res is not None:
+            res["driver"] = c_prof["driver"]
+            return res
+        if idx < len(candidates) - 1:
+            next_name = candidates[idx + 1][0]
+            info_log(f"第二大脑 `{c_name}` 不可用或额度耗尽，自动切换至替补顾问 `{next_name}`...")
+    tried = " → ".join(name for name, _ in candidates)
+    info_log(f"提示：所有第二大脑候选（{tried}）均不可用或额度耗尽，已安全降级为单主脑继续主流程。")
+    return None
+
+
 def cmd_consult(args: list[str]) -> None:
     switched = pop_flags(args, "--diff")
     opts = pop_options(args, "--to", "--primary", "--reason", "--timeout")
@@ -3655,22 +3729,20 @@ def cmd_consult(args: list[str]) -> None:
 
     cfg = load_config()
     primary_name = opts.get("primary") or detect_host_agent(cfg) or ""
-    picked = select_consultant(cfg, opts.get("to"), primary_name)
-    if picked is None:
+    chain = select_consultant_chain(cfg, opts.get("to"), primary_name)
+    if not chain:
         raise ForemanError(
             "未检测到可用的异构第二大脑顾问成员，请先用 `profile set-default --consultant <成员>` 指定或通过 `--to <成员>` 传入。",
             1,
         )
-    c_name, c_prof = picked
     facts_parts = [raw_facts]
     if "diff" in switched:
         repo_facts = _collect_blind_repo_facts(work_dir, include_diff=True)
         if repo_facts:
             facts_parts.append(repo_facts)
     cid = new_task_id("b")
-    res = run_blind_consult(
-        consultant_name=c_name,
-        consultant_profile=c_prof,
+    res = run_blind_consult_chain(
+        chain,
         work_dir=work_dir,
         reason=reason,
         facts="\n\n".join(facts_parts),
@@ -3679,7 +3751,7 @@ def cmd_consult(args: list[str]) -> None:
     )
     if res is None:
         sys.exit(2)
-    print(f"=== [SECOND-BRAIN BLIND REVIEW] Consultant: {c_name} ({c_prof['driver']}, {_format_duration(res['duration_sec'])}) ===")
+    print(f"=== [SECOND-BRAIN BLIND REVIEW] Consultant: {res['consultant']} ({res.get('driver', '?')}, {_format_duration(res['duration_sec'])}) ===")
     print(res["answer"])
 
 
@@ -3953,15 +4025,20 @@ def cmd_cruise(args: list[str]) -> None:
     lead_label = f"{lead_name}（{lead_model_disp}）" if lead_model_disp else lead_name
 
     consult_enabled = "no_consult" not in switched
-    consultant_pair: Optional[tuple[str, dict[str, Any]]] = None
+    consultant_chain: list[tuple[str, dict[str, Any]]] = []
     if consult_enabled:
-        consultant_pair = select_consultant(cfg, opts.get("consultant"), lead_name)
+        consultant_chain = select_consultant_chain(cfg, opts.get("consultant"), lead_name)
     if not consult_enabled:
         consult_note = "已关闭（单主脑模式）"
-    elif consultant_pair:
-        c_nm, c_pr = consultant_pair
+    elif consultant_chain:
+        c_nm, c_pr = consultant_chain[0]
         c_md = c_pr.get("model") or ""
-        consult_note = f"开启 → {c_nm}（{c_md}）" if c_md else f"开启 → {c_nm}"
+        head = f"{c_nm}（{c_md}）" if c_md else c_nm
+        if len(consultant_chain) > 1:
+            tail = " → ".join(n for n, _ in consultant_chain[1:])
+            consult_note = f"开启 → {head}（替补: {tail}）"
+        else:
+            consult_note = f"开启 → {head}"
     else:
         consult_note = "开启（未检测到可用异构顾问，自动跳过）"
 
@@ -4049,10 +4126,9 @@ def cmd_cruise(args: list[str]) -> None:
         if "no_commit" not in switched:
             if sha := _git_auto_commit_phase(work_dir, f"chore(cruise): initialize {plan_rel_norm}"):
                 commits.append(f"{sha} (init plan)")
-        if consultant_pair:
-            c_res = run_blind_consult(
-                consultant_name=consultant_pair[0],
-                consultant_profile=consultant_pair[1],
+        if consultant_chain:
+            c_res = run_blind_consult_chain(
+                consultant_chain,
                 work_dir=work_dir,
                 reason=f"起飞前盲审新建计划 {plan_rel_norm}",
                 facts=f"项目原始目标：\n{goal_text}\n\n待审核计划（{plan_rel_norm}）：\n{plan_after_boot[:12000]}",
@@ -4159,7 +4235,7 @@ def cmd_cruise(args: list[str]) -> None:
                 "请核查遗留工作并在验收通过后将其 `**Status:**` 更新为 `complete`。"
             )
             if attempts[pnum] <= max_retries:
-                if consultant_pair and pnum not in consulted_phases:
+                if consultant_chain and pnum not in consulted_phases:
                     consulted_phases.add(pnum)
                     prog_tail = ""
                     prog_path = os.path.join(work_dir, "progress.md")
@@ -4173,9 +4249,8 @@ def cmd_cruise(args: list[str]) -> None:
                         + (f"{repo_facts}\n\n" if repo_facts else "")
                         + (f"progress.md 末尾摘要：\n{prog_tail}" if prog_tail else "")
                     )
-                    c_res = run_blind_consult(
-                        consultant_name=consultant_pair[0],
-                        consultant_profile=consultant_pair[1],
+                    c_res = run_blind_consult_chain(
+                        consultant_chain,
                         work_dir=work_dir,
                         reason=f"阶段未收敛防死循环盲审：{target['header']}",
                         facts=facts,
@@ -4201,12 +4276,11 @@ def cmd_cruise(args: list[str]) -> None:
                 with open(plan_full, encoding="utf-8") as pf:
                     raw_plan = pf.read()
                 v_note = f"阶段外部独立验证 `{verify_cmd}` 失败:\n{v_each['summary']}"
-                if attempts[pnum] <= max_retries and consultant_pair and pnum not in consulted_phases:
+                if attempts[pnum] <= max_retries and consultant_chain and pnum not in consulted_phases:
                     consulted_phases.add(pnum)
                     repo_facts = _collect_blind_repo_facts(work_dir, include_diff=False)
-                    c_res = run_blind_consult(
-                        consultant_name=consultant_pair[0],
-                        consultant_profile=consultant_pair[1],
+                    c_res = run_blind_consult_chain(
+                        consultant_chain,
                         work_dir=work_dir,
                         reason=f"阶段验证失败盲审：{target['header']}",
                         facts=f"阶段要求（{target['header']}）：\n{target.get('body', '')}\n\n{v_note}\n\n{repo_facts}",
@@ -4249,10 +4323,9 @@ def cmd_cruise(args: list[str]) -> None:
         if not final_verify["passed"]:
             info_log(f"最终回归验证未通过，准备拉起最后 1 次全新总控会话执行收敛修复...")
             final_consult_note = ""
-            if consultant_pair:
-                c_res = run_blind_consult(
-                    consultant_name=consultant_pair[0],
-                    consultant_profile=consultant_pair[1],
+            if consultant_chain:
+                c_res = run_blind_consult_chain(
+                    consultant_chain,
                     work_dir=work_dir,
                     reason="最终回归验证失败盲审",
                     facts=(
@@ -4351,8 +4424,8 @@ HELP_TEXT = f"""agent-foreman {VERSION} — 轻量主从契约式 AI 调度与�
   foreman.py profile add-api <name> --protocol <openai|anthropic> --base-url <URL> --model <M> [--api-key-env VAR] [--env-file F]
   foreman.py profile add-cli <name> --driver <acp|claude|codex|agy> [--model M] [--env-file F] -- <启动命令...>
   foreman.py profile add-handoff <name> [--label 描述]    添加桌面/网页端剪贴板桥接成员（如消费级豆包客户端）
-  foreman.py profile set-default [--scout S] [--worker W] [--fallbacks w1,w2] [--consultant C|none]
-                                                          设置默认斥候、工兵、故障替补链与第二大脑盲审顾问
+  foreman.py profile set-default [--scout S] [--worker W] [--fallbacks w1,w2] [--consultant C|none] [--consultant-fallbacks c1,c2|none]
+                                                          设置默认斥候、工兵、故障替补链与第二大脑盲审链
 
   foreman.py scout <dir> <问题或文件> [--to W] [--copy] [--async]
                                                           只读探路：派便宜模型摸清文件行号与调用链，省主脑上下文

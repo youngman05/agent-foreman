@@ -1440,6 +1440,110 @@ if __name__ == "__main__":
         finally:
             server.stop()
 
+    def test_18_consultant_fallback_chain_and_graceful_skip(self) -> None:
+        self.init_git_repo()
+        server = _MockLLMServer()
+        base_url = server.start()
+        try:
+            for name, mod in (
+                ("lead-astra", "gpt-6.3-astra"),
+                ("c-primary", "gemini-4-carbon-high"),
+                ("c-backup", "claude-opus-5-5-high"),
+            ):
+                self.assertEqual(
+                    self.run_cli(
+                        "profile",
+                        "add-api",
+                        name,
+                        "--protocol",
+                        "openai",
+                        "--base-url",
+                        base_url,
+                        "--model",
+                        mod,
+                        "--api-key-env",
+                        "TEST_RELAY_KEY",
+                    ).returncode,
+                    0,
+                )
+            self.run_cli("profile", "add-handoff", "doubao")
+            bad_fb = self.run_cli("profile", "set-default", "--consultant-fallbacks", "doubao")
+            self.assertEqual(bad_fb.returncode, 1)
+            self.assertIn("不能设为自动第二大脑替补", bad_fb.stderr)
+
+            ok = self.run_cli("profile", "set-default", "--consultant", "c-primary", "--consultant-fallbacks", "c-backup")
+            self.assertEqual(ok.returncode, 0, ok.stderr)
+
+            # 1) Standalone consult: primary hits 403 quota exhausted -> auto-switches to c-backup!
+            server.scripted_responses = [
+                {"_http_status": 403, "error": {"code": "quota_exceeded", "message": "Quota exhausted."}},
+                {"choices": [{"message": {"role": "assistant", "content": "BACKUP_ADVISOR_OK"}}], "usage": {"prompt_tokens": 90, "completion_tokens": 12}},
+            ]
+            c_res = self.run_cli("consult", self.proj_dir, "test failover", extra_env={"TEST_RELAY_KEY": "dummy-key"})
+            self.assertEqual(c_res.returncode, 0, c_res.stderr)
+            self.assertIn("Consultant: c-backup", c_res.stdout)
+            self.assertIn("BACKUP_ADVISOR_OK", c_res.stdout)
+            self.assertIn("自动切换至替补顾问 `c-backup`", c_res.stderr)
+
+            # 2) Cruise: ALL consultants exhausted -> logs graceful downgrade and cruise STILL finishes exit 0!
+            server.requests.clear()
+            plan_path = os.path.join(self.proj_dir, "task_plan.md")
+            with open(plan_path, "w", encoding="utf-8") as pf:
+                pf.write("# Plan\n### Phase 1: Survive Exhausted Consultants\n- **Status:** in_progress\n")
+            plan_done = "# Plan\n### Phase 1: Survive Exhausted Consultants\n- **Status:** complete\n"
+            server.scripted_responses = [
+                # Lead attempt 1 stalls
+                {"choices": [{"message": {"role": "assistant", "content": "Retrying soon"}}], "usage": {"prompt_tokens": 50, "completion_tokens": 5}},
+                # c-primary exhausted
+                {"_http_status": 429, "error": {"message": "Rate limit exceeded"}},
+                # c-backup exhausted
+                {"_http_status": 403, "error": {"message": "Quota exhausted"}},
+                # Lead attempt 2 still runs and completes Phase 1!
+                {
+                    "choices": [
+                        {
+                            "message": {
+                                "role": "assistant",
+                                "content": "",
+                                "tool_calls": [
+                                    {
+                                        "id": "done_1",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "write_file",
+                                            "arguments": json.dumps({"path": "task_plan.md", "content": plan_done}),
+                                        },
+                                    }
+                                ],
+                            }
+                        }
+                    ],
+                    "usage": {"prompt_tokens": 80, "completion_tokens": 15},
+                },
+                {"choices": [{"message": {"role": "assistant", "content": "[PHASE COMPLETE]"}}], "usage": {"prompt_tokens": 90, "completion_tokens": 5}},
+            ]
+            cr = self.run_cli(
+                "cruise",
+                self.proj_dir,
+                "--lead",
+                "lead-astra",
+                "--no-commit",
+                "--max-retries",
+                "1",
+                extra_env={"TEST_RELAY_KEY": "dummy-key"},
+            )
+            self.assertEqual(cr.returncode, 0, cr.stdout + "\n" + cr.stderr)
+            self.assertIn("替补: c-backup", cr.stderr)
+            self.assertIn("已安全降级为单主脑继续主流程", cr.stderr)
+            self.assertIn("第二大脑盲审: 0 次", cr.stdout)
+            models = [r["body"]["model"] for r in server.requests]
+            self.assertEqual(
+                models,
+                ["gpt-6.3-astra", "gemini-4-carbon-high", "claude-opus-5-5-high", "gpt-6.3-astra", "gpt-6.3-astra"],
+            )
+        finally:
+            server.stop()
+
 
 if __name__ == "__main__":
     unittest.main()
