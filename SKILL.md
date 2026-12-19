@@ -9,7 +9,7 @@ description: 主从契约式 AI 调度与验收台。让你当前使用的旗舰
 
 命令入口：`python <本文件所在目录>/foreman.py`（先运行 `profile list` 查看可用成员；若尚未初始化，先运行 `init`）。当自动识别未标出你自己时，调用 `scout`/`dispatch` 请带上 `--me <你的成员名>` 避免派给自己。
 
-## 五条核心控费与质量纪律
+## 六条核心控费与质量纪律
 
 1. **小改豁免阈值（防负收益外包）**
    - 预估改动 **≤ 30 行、涉及文件 ≤ 2 个且无需多轮跑重型测试试错** 的微调，直接由你自己动手改完，禁止走 `dispatch` 外包。
@@ -32,6 +32,16 @@ description: 主从契约式 AI 调度与验收台。让你当前使用的旗舰
    - 发现缺陷需打回时，运行 `python <目录>/foreman.py revise <task_id> "<修改指令>"`。
    - 打回指令必须极简（≤ 150 字），第一句必须写明 **“保留某某文件已正确的改动，严禁回退或重写”**，然后精确指出缺陷的文件、行号与改法（参见 [templates/revise.md](templates/revise.md)）。
    - 默认最多打回 **2 次**。若 2 次打回后仍剩少量边角问题，或从一开始就只差两三行微调，**严禁继续打回**——直接保留 Worker 已完成的 90% 代码骨架，由你亲自改完最后 10% 收尾。
+6. **静默休眠等待（Zero-Polling Async & Wait，严禁轮询烧额度）**
+   - 工兵施工通常耗时 20 秒～数分钟。**严禁在等待期间反复查询进程状态、读取工兵 `.log` 临时日志或短间隔轮询**（每唤醒一轮都会重发整段主上下文计费）。
+   - 标准异步休眠流：
+     1. 后台派发：`python <目录>/foreman.py dispatch <项目目录> <Spec文件> --async`（`scout` 与 `revise` 同样支持 `--async`；并行派多单可叠加 `--worktree --async`），瞬间拿到 `Task: <task_id>`。
+     2. 静默阻塞收卷：`python <目录>/foreman.py wait <task_id...>`（默认最长阻塞 540 秒，可用 `--timeout <秒>` 或 `--any`）。该命令在交卷前**零字节输出**，交卷瞬间一次性返回完整 `[FOREMAN AUDIT REPORT]`；若返回退出码 `124`（超时仍在跑），直接再次运行同一条 `wait` 即可。
+   - 各宿主零轮询姿势：
+     - **Codex（GPT-6.3 Astra）**：
+       - 若工具为直接的 `exec_command` + `write_stdin`：先用 `exec_command` 运行 `wait <task_id>`（`yield_time_ms: 30000`）；若 30s 未完返回 `session_id`，紧接着调 `write_stdin` 时**必须显式传 `chars: "", yield_time_ms: 300000`**（Windows 下 `write_stdin` 单次可静默阻塞 5 分钟，且工兵一旦交卷会立刻提前返回）。
+       - 若工具为 V8 JS 编排器 `exec`：首行写 `// @exec: {"yield_time_ms": 300000, "max_output_tokens": 12000}`，并在同一段 JS 内用 `while (r.session_id !== undefined) { r = await tools.write_stdin({session_id: r.session_id, chars: "", yield_time_ms: 300000}); out += r.output; }` 本地等完再 `text(out)`；若 `exec` 返回 `cell_id`，调 `wait` 工具时显式传 `yield_time_ms: 300000`。
+     - **Claude Code / Antigravity**：将 `foreman.py wait <task_id>` 设为后台命令运行后立即结束当前回复，等系统完成通知自动唤醒，禁止主动轮询。
 
 ## 与文件式记忆系统（PWF）的并行分工
 

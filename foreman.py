@@ -32,6 +32,7 @@ import sys
 import tempfile
 import threading
 import time
+import traceback
 import urllib.error
 import urllib.request
 import uuid
@@ -56,6 +57,10 @@ DEFAULT_VERIFY_TIMEOUT_SEC = int(os.environ.get("AGENT_FOREMAN_VERIFY_TIMEOUT", 
 MAX_AUDIT_DIFF_CHARS = 24000
 MAX_TOOL_OUTPUT_CHARS = 12000
 MAX_CLI_ARG_BYTES = 18000 if os.name == "nt" else 90000
+JOB_POLL_INTERVAL_SEC = 2.0
+DEFAULT_WAIT_TIMEOUT_SEC = int(os.environ.get("AGENT_FOREMAN_WAIT_TIMEOUT", "540"))
+JOB_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+ASYNC_HANDOFF_ERR = "handoff 驱动不支持 --async（需人工粘贴回复），请去掉 --async"
 
 VALID_DRIVERS = ("api", "acp", "claude", "codex", "agy", "handoff")
 VALID_PROTOCOLS = ("openai", "anthropic")
@@ -85,6 +90,7 @@ IGNORED_DIRS: frozenset[str] = frozenset(
         ".pytest_cache",
         ".mypy_cache",
         ".ruff_cache",
+        ".serena",
         ".foreman-worktrees",
         "dist",
         "build",
@@ -262,6 +268,163 @@ def append_ledger(entry: dict[str, Any]) -> None:
 def new_task_id(prefix: str = "t") -> str:
     stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
     return f"{prefix}-{stamp}-{uuid.uuid4().hex[:6]}"
+
+
+# ---------------------------------------------------------------------------
+# Async Background Jobs (dispatch/revise/scout --async + wait)
+# ---------------------------------------------------------------------------
+
+def _now_iso() -> str:
+    return datetime.datetime.now().isoformat(timespec="seconds")
+
+
+def job_path(job_id: str) -> str:
+    return os.path.join(tasks_dir(), f"{job_id}.job.json")
+
+
+def load_job(job_id: str) -> Optional[dict[str, Any]]:
+    path = job_path(job_id)
+    if not os.path.exists(path):
+        return None
+    with open(path, encoding="utf-8") as f:
+        return json.load(f)
+
+
+def update_job(job_id: str, fields: dict[str, Any], require_status: Optional[str] = None) -> Optional[dict[str, Any]]:
+    """Atomically merge `fields` into the job record. If `require_status` is given and the current
+    status differs, nothing is written and None is returned."""
+    with state_lock():
+        job = load_job(job_id) or {}
+        if require_status is not None and job.get("status") != require_status:
+            return None
+        job.update(fields)
+        write_json_atomic(job_path(job_id), job)
+        return job
+
+
+def _pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    if os.name == "nt":
+        # NEVER use os.kill(pid, 0) on Windows: it calls TerminateProcess.
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+        kernel32.GetExitCodeProcess.argtypes = (wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD))
+        kernel32.CloseHandle.argtypes = (wintypes.HANDLE,)
+        handle = kernel32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not handle:
+            return ctypes.get_last_error() == 5  # ERROR_ACCESS_DENIED -> process exists
+        try:
+            code = wintypes.DWORD()
+            if not kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
+                return False
+            return code.value == 259  # STILL_ACTIVE
+        finally:
+            kernel32.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def spawn_async_job(job_id: str, mode: str, sub_argv: list[str]) -> str:
+    """Launch `foreman.py _run-job <job_id> -- <sub_argv>` fully detached; return the report path."""
+    if not JOB_ID_RE.fullmatch(job_id):
+        raise ForemanError(f"任务 ID 非法: {job_id!r}", 1)
+    existing = load_job(job_id)
+    if existing and existing.get("status") == "running":
+        pid = existing.get("pid")
+        if pid is None or _pid_alive(int(pid)):
+            raise ForemanError(f"任务 {job_id} 仍在后台运行中，请先运行 `python foreman.py wait {job_id}`", 1)
+    stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+    report_path = os.path.join(tasks_dir(), f"{job_id}.{mode}-{stamp}.report.txt")
+    os.makedirs(tasks_dir(), exist_ok=True)
+    update_job(
+        job_id,
+        {
+            "job_id": job_id,
+            "mode": mode,
+            "status": "running",
+            "pid": None,
+            "report_path": report_path,
+            "started_at": _now_iso(),
+            "finished_at": None,
+            "exit_code": None,
+        },
+    )
+    kwargs: dict[str, Any] = {}
+    if os.name == "nt":
+        # CREATE_NO_WINDOW attaches a hidden console inherited by child git/python/test commands
+        # so background workers never flash console windows on the user's desktop.
+        kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW
+    else:
+        kwargs["start_new_session"] = True
+    try:
+        proc = subprocess.Popen(
+            [sys.executable, os.path.realpath(__file__), "_run-job", job_id, "--", *sub_argv],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            cwd=os.getcwd(),
+            env=dict(os.environ),
+            close_fds=True,
+            **kwargs,
+        )
+    except OSError as err:
+        update_job(job_id, {"status": "crashed", "exit_code": 99, "finished_at": _now_iso()})
+        raise ForemanError(f"后台进程启动失败: {err}", 2)
+    with state_lock():
+        job = load_job(job_id) or {}
+        if job.get("status") == "running" and job.get("pid") is None:
+            job["pid"] = proc.pid
+            write_json_atomic(job_path(job_id), job)
+    return report_path
+
+
+def print_async_ack(job_id: str, worker_name: str) -> None:
+    print(f"[ASYNC] 已后台派发 Task: {job_id} → {worker_name}")
+    print(
+        f"下一步只需运行: python foreman.py wait {job_id}   "
+        "（等待期间零输出，交卷后返回完整审计报告；禁止读取日志或轮询状态）"
+    )
+
+
+def _settle_job(job_id: str) -> dict[str, Any]:
+    """Reload a job; if it claims `running` but its process is gone, mark it crashed."""
+    job = load_job(job_id) or {}
+    if job.get("status") != "running":
+        return job
+    pid = job.get("pid")
+    dead = False
+    if pid is not None:
+        dead = not _pid_alive(int(pid))
+    else:
+        try:
+            started = datetime.datetime.fromisoformat(str(job.get("started_at")))
+            dead = (datetime.datetime.now() - started).total_seconds() > 30
+        except ValueError:
+            dead = True
+    if not dead:
+        return job
+    marked = update_job(
+        job_id, {"status": "crashed", "exit_code": 99, "finished_at": _now_iso()}, require_status="running"
+    )
+    return marked if marked is not None else (load_job(job_id) or job)
+
+
+def _job_elapsed_sec(job: dict[str, Any]) -> int:
+    try:
+        started = datetime.datetime.fromisoformat(str(job.get("started_at")))
+        return int((datetime.datetime.now() - started).total_seconds())
+    except ValueError:
+        return 0
 
 
 def detect_host_agent(cfg: dict[str, Any], explicit: Optional[str] = None) -> Optional[str]:
@@ -570,7 +733,8 @@ def take_workspace_snapshot(folder: str) -> dict[str, Any]:
                 idx += 1
                 if len(entry) > 3:
                     status, rel = entry[:2], normalize_rel_path(entry[3:])
-                    dirty_git_files.append(rel)
+                    if not any(part in IGNORED_DIRS for part in rel.split("/")):
+                        dirty_git_files.append(rel)
                     if ("R" in status or "C" in status) and idx < len(tokens):
                         idx += 1
 
@@ -2273,8 +2437,9 @@ def cmd_profile(args: list[str]) -> None:
 
 
 def cmd_scout(args: list[str]) -> None:
-    switched = pop_flags(args, "--copy")
-    opts = pop_options(args, "--to", "--me", "--model", "--effort", "--context", "--timeout")
+    raw_args = list(args)
+    switched = pop_flags(args, "--copy", "--async")
+    opts = pop_options(args, "--to", "--me", "--model", "--effort", "--context", "--timeout", "--task-id")
     if len(args) != 2 or not os.path.isdir(args[0]):
         raise ForemanError(
             "用法: scout <项目目录> <探路问题或文件> [--to <成员>] [--model M] [--context file1,file2] [--copy]",
@@ -2288,8 +2453,22 @@ def cmd_scout(args: list[str]) -> None:
     cfg = load_config()
     me = detect_host_agent(cfg, opts.get("me"))
     worker_name, profile = select_worker(cfg, "scout", opts.get("to"), me)
+    if "task_id" in opts:
+        if not JOB_ID_RE.fullmatch(opts["task_id"]):
+            raise ForemanError(f"--task-id 非法: {opts['task_id']!r}", 1)
+        task_id = opts["task_id"]
+    else:
+        task_id = new_task_id("s")
+    if "async" in switched:
+        if profile["driver"] == "handoff":
+            raise ForemanError(ASYNC_HANDOFF_ERR, 1)
+        sub_argv = ["scout"] + [a for a in raw_args if a != "--async"]
+        if "task_id" not in opts:
+            sub_argv += ["--task-id", task_id]
+        spawn_async_job(task_id, "scout", sub_argv)
+        print_async_ack(task_id, worker_name)
+        return
     timeout_min = float(opts["timeout"]) if "timeout" in opts else DEFAULT_TIMEOUT_MINUTES
-    task_id = new_task_id("s")
     prompt = build_scout_prompt(work_dir, query)
 
     if profile["driver"] == "handoff":
@@ -2344,8 +2523,22 @@ def cmd_scout(args: list[str]) -> None:
     print("\n[总控提示] 以上为斥候探路简报，请核实关键切入点后编写精确 Spec 调用 `dispatch` 派单施工。")
 
 
+def _ensure_clean_worktree(work_dir: str, switched: set[str]) -> None:
+    pre_check = take_workspace_snapshot(work_dir)
+    non_memory_dirty = [
+        p for p in pre_check["dirty_git"] if os.path.basename(p).lower() not in PROTECTED_MEMORY_FILES
+    ]
+    if pre_check["is_git"] and non_memory_dirty and "allow_dirty" not in switched:
+        raise ForemanError(
+            f"目标目录存在未提交的业务文件改动 ({len(non_memory_dirty)} 个文件: {', '.join(non_memory_dirty[:5])})。\n"
+            "建议加上 `--worktree` 在独立沙箱中派单（最安全），或确认无冲突后加 `--allow-dirty` 在当前目录直接施工。",
+            1,
+        )
+
+
 def cmd_dispatch(args: list[str]) -> None:
-    switched = pop_flags(args, "--worktree", "--allow-dirty", "--strict-spec", "--copy")
+    raw_args = list(args)
+    switched = pop_flags(args, "--worktree", "--allow-dirty", "--strict-spec", "--copy", "--async")
     opts = pop_options(
         args,
         "--to",
@@ -2358,6 +2551,7 @@ def cmd_dispatch(args: list[str]) -> None:
         "--max-revise",
         "--context",
         "--timeout",
+        "--task-id",
     )
     if len(args) != 2 or not os.path.isdir(args[0]):
         raise ForemanError(
@@ -2392,7 +2586,24 @@ def cmd_dispatch(args: list[str]) -> None:
     cfg = load_config()
     me = detect_host_agent(cfg, opts.get("me"))
     worker_name, profile = select_worker(cfg, "worker", opts.get("to"), me)
-    task_id = new_task_id("t")
+    if "task_id" in opts:
+        if not JOB_ID_RE.fullmatch(opts["task_id"]):
+            raise ForemanError(f"--task-id 非法: {opts['task_id']!r}", 1)
+        task_id = opts["task_id"]
+    else:
+        task_id = new_task_id("t")
+
+    if "async" in switched:
+        if profile["driver"] == "handoff":
+            raise ForemanError(ASYNC_HANDOFF_ERR, 1)
+        if "worktree" not in switched:
+            _ensure_clean_worktree(origin_dir, switched)
+        sub_argv = ["dispatch"] + [a for a in raw_args if a != "--async"]
+        if "task_id" not in opts:
+            sub_argv += ["--task-id", task_id]
+        spawn_async_job(task_id, "dispatch", sub_argv)
+        print_async_ack(task_id, worker_name)
+        return
 
     is_wt = "worktree" in switched
     wt_branch = ""
@@ -2402,16 +2613,7 @@ def cmd_dispatch(args: list[str]) -> None:
         info_log(f"已创建独立 Git Worktree 沙箱: {work_dir} (分支 {wt_branch})")
     else:
         work_dir = origin_dir
-        pre_check = take_workspace_snapshot(work_dir)
-        non_memory_dirty = [
-            p for p in pre_check["dirty_git"] if os.path.basename(p).lower() not in PROTECTED_MEMORY_FILES
-        ]
-        if pre_check["is_git"] and non_memory_dirty and "allow_dirty" not in switched:
-            raise ForemanError(
-                f"目标目录存在未提交的业务文件改动 ({len(non_memory_dirty)} 个文件: {', '.join(non_memory_dirty[:5])})。\n"
-                "建议加上 `--worktree` 在独立沙箱中派单（最安全），或确认无冲突后加 `--allow-dirty` 在当前目录直接施工。",
-                1,
-            )
+        _ensure_clean_worktree(work_dir, switched)
 
     baseline_snap = take_workspace_snapshot(work_dir)
     prompt = build_dispatch_prompt(work_dir, spec_text, allow_files, forbid_files, verify_cmd)
@@ -2521,7 +2723,8 @@ def cmd_dispatch(args: list[str]) -> None:
 
 
 def cmd_revise(args: list[str]) -> None:
-    switched = pop_flags(args, "--force", "--copy")
+    raw_args = list(args)
+    switched = pop_flags(args, "--force", "--copy", "--async")
     opts = pop_options(args, "--verify", "--context", "--timeout")
     if len(args) != 2:
         raise ForemanError("用法: revise <task_id> <打回修改意见或文件> [--verify <命令>] [--force] [--copy]", 1)
@@ -2555,6 +2758,13 @@ def cmd_revise(args: list[str]) -> None:
     work_dir = task["work_dir"]
     if not os.path.isdir(work_dir):
         raise ForemanError(f"原任务工作目录已不存在: {work_dir}", 1)
+
+    if "async" in switched:
+        if profile["driver"] == "handoff":
+            raise ForemanError(ASYNC_HANDOFF_ERR, 1)
+        spawn_async_job(task["task_id"], "revise", ["revise"] + [a for a in raw_args if a != "--async"])
+        print_async_ack(task["task_id"], worker_name)
+        return
 
     prompt = build_revise_prompt(feedback, next_round, max_rev, task["allow_files"], task["verify_cmd"])
 
@@ -2817,6 +3027,110 @@ def cmd_stats(args: list[str]) -> None:
     print(f"API 工兵直计量: Input={p_tok:,} tokens (其中 Cache 命中={cache_tok:,}), Output={c_tok:,} tokens")
 
 
+def cmd_run_job(args: list[str]) -> None:
+    """Internal: run a foreman sub-command with stdout/stderr captured into the job report file."""
+    if len(args) < 3 or args[1] != "--":
+        raise ForemanError("内部命令用法: _run-job <job_id> -- <子命令参数...>", 1)
+    job_id, sub_argv = args[0], args[2:]
+    job = load_job(job_id)
+    if not job or not job.get("report_path"):
+        raise ForemanError(f"未找到后台任务记录: {job_id}", 1)
+    update_job(job_id, {"pid": os.getpid()}, require_status="running")
+    report_path = job["report_path"]
+    env = dict(os.environ)
+    env["PYTHONUTF8"] = "1"
+    env["PYTHONIOENCODING"] = "utf-8"
+    rc = 99
+    try:
+        with open(report_path, "w", encoding="utf-8") as rf:
+            proc = subprocess.run(
+                [sys.executable, os.path.realpath(__file__), *sub_argv],
+                stdin=subprocess.DEVNULL,
+                stdout=rf,
+                stderr=subprocess.STDOUT,
+                cwd=os.getcwd(),
+                env=env,
+            )
+            rc = proc.returncode
+    except BaseException:
+        rc = 99
+        with contextlib.suppress(OSError):
+            with open(report_path, "a", encoding="utf-8") as rf:
+                rf.write("\n[foreman _run-job 异常]\n" + traceback.format_exc())
+    finally:
+        update_job(job_id, {"status": "done", "exit_code": rc, "finished_at": _now_iso()})
+
+
+def cmd_wait(args: list[str]) -> None:
+    switched = pop_flags(args, "--any")
+    opts = pop_options(args, "--timeout")
+    if not args:
+        raise ForemanError("用法: wait <task_id> [<task_id> ...] [--timeout <秒>] [--any]", 1)
+    timeout_sec = float(opts["timeout"]) if "timeout" in opts else float(DEFAULT_WAIT_TIMEOUT_SEC)
+    ids = list(dict.fromkeys(args))
+    for jid in ids:
+        if not JOB_ID_RE.fullmatch(jid) or load_job(jid) is None:
+            raise ForemanError(f"未找到后台任务: {jid}（只有 --async 派发的任务才能 wait）", 1)
+
+    # Silent blocking loop: absolutely no output until completion or timeout.
+    deadline = time.time() + timeout_sec
+    finished: dict[str, dict[str, Any]] = {}
+    latest: dict[str, dict[str, Any]] = {}
+    while True:
+        for jid in ids:
+            if jid in finished:
+                continue
+            job = _settle_job(jid)
+            latest[jid] = job
+            if job.get("status") in ("done", "crashed"):
+                finished[jid] = job
+        if len(finished) == len(ids) or ("any" in switched and finished):
+            break
+        remaining = deadline - time.time()
+        if remaining <= 0:
+            break
+        time.sleep(min(JOB_POLL_INTERVAL_SEC, max(0.05, remaining)))
+
+    pending = [jid for jid in ids if jid not in finished]
+    timed_out = bool(pending) and ("any" not in switched or not finished)
+    codes: list[int] = []
+    for jid in ids:
+        if jid not in finished:
+            continue
+        job = finished[jid]
+        code = int(job.get("exit_code") if job.get("exit_code") is not None else 99)
+        codes.append(code)
+        print(f"===== [WAIT RESULT] {jid} | mode={job.get('mode', '?')} | exit={code} =====")
+        report = ""
+        rp = job.get("report_path") or ""
+        if rp and os.path.exists(rp):
+            with open(rp, encoding="utf-8", errors="replace") as f:
+                report = f.read()
+        if report.strip():
+            print(report.rstrip())
+        elif job.get("status") == "crashed":
+            print("(后台进程异常退出，无报告输出)")
+        else:
+            print("(任务已结束，但报告为空)")
+    if pending:
+        if timed_out:
+            joined = " ".join(pending)
+            for jid in pending:
+                print(
+                    f"[WAIT TIMEOUT] {jid} 仍在运行 (已运行 {_job_elapsed_sec(latest.get(jid, {}))}s)。"
+                    f"再次运行 `python foreman.py wait {joined}` 继续等待。"
+                )
+        else:
+            for jid in pending:
+                print(f"[STILL RUNNING] {jid}")
+    sys.stdout.flush()
+    if pending and timed_out:
+        sys.exit(124)
+    if all(c == 0 for c in codes):
+        return
+    sys.exit(3 if 3 in codes else max(c for c in codes if c != 0))
+
+
 COMMANDS: dict[str, Callable[[list[str]], None]] = {
     "init": cmd_init,
     "profile": cmd_profile,
@@ -2826,6 +3140,8 @@ COMMANDS: dict[str, Callable[[list[str]], None]] = {
     "apply": cmd_apply,
     "worktree": cmd_worktree,
     "stats": cmd_stats,
+    "wait": cmd_wait,
+    "_run-job": cmd_run_job,
 }
 
 HELP_TEXT = f"""agent-foreman {VERSION} — 轻量主从契约式 AI 调度与验收台
@@ -2838,10 +3154,13 @@ HELP_TEXT = f"""agent-foreman {VERSION} — 轻量主从契约式 AI 调度与�
   foreman.py profile add-handoff <name> [--label 描述]    添加桌面/网页端剪贴板桥接成员（如消费级豆包客户端）
   foreman.py profile set-default [--scout S] [--worker W] 设置默认探路斥候与施工工兵
 
-  foreman.py scout <dir> <问题或文件> [--to W] [--copy]   只读探路：派便宜模型摸清文件行号与调用链，省主脑上下文
-  foreman.py dispatch <dir> <Spec或文件> [--to W] [--allow f1,f2] [--forbid f3] [--verify "pytest -q"] [--worktree] [--copy]
+  foreman.py scout <dir> <问题或文件> [--to W] [--copy] [--async]
+                                                          只读探路：派便宜模型摸清文件行号与调用链，省主脑上下文
+  foreman.py dispatch <dir> <Spec或文件> [--to W] [--allow f1,f2] [--forbid f3] [--verify "pytest -q"] [--worktree] [--copy] [--async]
                                                           契约派单：工兵施工 + 白名单越界拦截 + 外部独立跑测试 + 抓真实 Diff
-  foreman.py revise <task_id> <打回指令或文件> [--copy]   精准打回：原会话续改（默认最多 2 次，超限触发熔断提醒主脑接管）
+  foreman.py revise <task_id> <打回指令或文件> [--copy] [--async]
+                                                          精准打回：原会话续改（默认最多 2 次，超限触发熔断提醒主脑接管）
+  foreman.py wait <task_id...> [--timeout 540] [--any]    阻塞等待 --async 后台任务：等待期间零输出，交卷后一次性返回审计报告（超时退出码 124）
   foreman.py apply <task_id> [--from-clipboard | --reply-file F]
                                                           补丁回填：解析豆包等网页/桌面端回复的代码块落盘并跑完整验收
   foreman.py worktree <list | accept <id> | discard <id>> 管理 `--worktree` 独立沙箱的合入与销毁

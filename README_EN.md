@@ -66,14 +66,17 @@ python3 foreman.py profile set-default --worker ds-flash
 ## Core Commands
 
 ```bash
-# 1. Read-only scouting (saves Foreman context)
-python3 foreman.py scout ./project "Map auth middleware files, line numbers, and call chain"
+# 1. Read-only scouting (saves Foreman context; add --async for detached background run)
+python3 foreman.py scout ./project "Map auth middleware files, line numbers, and call chain" [--async]
 
-# 2. Spec-driven dispatch (supports isolated --worktree execution)
-python3 foreman.py dispatch ./project ./spec.md --verify "pytest -q" --worktree
+# 2. Spec-driven dispatch (supports isolated --worktree and --async zero-polling execution)
+python3 foreman.py dispatch ./project ./spec.md --verify "pytest -q" --worktree [--async]
 
 # 3. Stateful revision with circuit-breaker protection
-python3 foreman.py revise <task_id> "Keep auth.py intact; handle empty token header at middleware.py:48"
+python3 foreman.py revise <task_id> "Keep auth.py intact; handle empty token header at middleware.py:48" [--async]
+
+# 3b. Silent blocking wait for --async jobs (zero output while running, emits full audit report on completion)
+python3 foreman.py wait <task_id...> [--timeout 540] [--any]
 
 # 4. Apply reply from GUI/Web chat models (handoff driver)
 python3 foreman.py apply <task_id> --from-clipboard

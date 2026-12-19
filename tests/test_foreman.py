@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from typing import Any
 
@@ -606,6 +607,276 @@ if __name__ == "__main__":
             self.assertIn("Lead agent note before dispatch", f.read())
         self.assertIn("diff --git a/calc.py b/calc.py", app_res.stdout)
         self.assertNotIn("Lead agent note before dispatch", app_res.stdout)
+
+    def test_09_async_dispatch_then_wait_returns_audit_report(self) -> None:
+        self.init_git_repo()
+        server = _MockLLMServer()
+        base_url = server.start()
+        try:
+            self.assertEqual(
+                self.run_cli(
+                    "profile",
+                    "add-api",
+                    "ds-flash",
+                    "--protocol",
+                    "openai",
+                    "--base-url",
+                    base_url,
+                    "--model",
+                    "deepseek-flash",
+                    "--api-key-env",
+                    "TEST_RELAY_KEY",
+                ).returncode,
+                0,
+            )
+            self.run_cli("profile", "set-default", "--scout", "ds-flash", "--worker", "ds-flash")
+
+            # 1) Async dispatch -> wait (first with intentional failure exit=3, then async revise -> wait exit=0)
+            server.scripted_responses = [
+                {
+                    "choices": [
+                        {
+                            "message": {
+                                "role": "assistant",
+                                "content": "",
+                                "tool_calls": [
+                                    {
+                                        "id": "c_async_1",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "edit_file",
+                                            "arguments": json.dumps(
+                                                {
+                                                    "path": "calc.py",
+                                                    "old_text": "def add(a, b):\n    return a + b",
+                                                    "new_text": "def add(a, b):\n    return a + b\n\ndef cube(x):\n    return x * x",
+                                                }
+                                            ),
+                                        },
+                                    }
+                                ],
+                            }
+                        }
+                    ],
+                    "usage": {"prompt_tokens": 300, "completion_tokens": 40},
+                },
+                {
+                    "choices": [{"message": {"role": "assistant", "content": "已实现 cube(x)"}}],
+                    "usage": {"prompt_tokens": 360, "completion_tokens": 20},
+                },
+            ]
+            spec_text = (
+                "Allow-Files: calc.py\n"
+                f'Verify-Cmd: "{sys.executable}" -c "import calc; assert calc.cube(3) == 27"\n'
+                "## 目标\n在 calc.py 新增 cube(x) 返回立方，禁止修改其他文件。\n"
+            )
+            disp_res = self.run_cli(
+                "dispatch", self.proj_dir, spec_text, "--async", extra_env={"TEST_RELAY_KEY": "dummy-key"}
+            )
+            self.assertEqual(disp_res.returncode, 0, disp_res.stderr)
+            self.assertIn("[ASYNC]", disp_res.stdout)
+            self.assertIn("wait", disp_res.stdout)
+            self.assertNotIn(".log", disp_res.stdout)
+            m_tid = foreman.re.search(r"Task:\s*(t-[a-zA-Z0-9-]+)", disp_res.stdout)
+            self.assertIsNotNone(m_tid)
+            tid = m_tid.group(1)  # type: ignore[union-attr]
+
+            wait_fail = self.run_cli("wait", tid, "--timeout", "50")
+            self.assertEqual(wait_fail.returncode, 3, wait_fail.stdout + "\n" + wait_fail.stderr)
+            self.assertEqual(wait_fail.stderr, "")
+            self.assertIn("[WAIT RESULT]", wait_fail.stdout)
+            self.assertIn("[FOREMAN AUDIT REPORT]", wait_fail.stdout)
+            self.assertIn("[FAIL]", wait_fail.stdout)
+
+            # Idempotent repeat wait returns identical exit code and audit report
+            wait_again = self.run_cli("wait", tid, "--timeout", "5")
+            self.assertEqual(wait_again.returncode, 3)
+            self.assertIn("[FOREMAN AUDIT REPORT]", wait_again.stdout)
+
+            # 2) Async revise fixes cube(x) -> wait returns 0
+            server.scripted_responses = [
+                {
+                    "choices": [
+                        {
+                            "message": {
+                                "role": "assistant",
+                                "content": "",
+                                "tool_calls": [
+                                    {
+                                        "id": "c_async_2",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "edit_file",
+                                            "arguments": json.dumps(
+                                                {
+                                                    "path": "calc.py",
+                                                    "old_text": "def cube(x):\n    return x * x",
+                                                    "new_text": "def cube(x):\n    return x * x * x",
+                                                }
+                                            ),
+                                        },
+                                    }
+                                ],
+                            }
+                        }
+                    ],
+                    "usage": {"prompt_tokens": 410, "completion_tokens": 35},
+                },
+                {
+                    "choices": [{"message": {"role": "assistant", "content": "已修正为 x * x * x"}}],
+                    "usage": {"prompt_tokens": 460, "completion_tokens": 15},
+                },
+            ]
+            rev_res = self.run_cli(
+                "revise",
+                tid,
+                "保留 add 不变，将 calc.py 中 cube 改为 x * x * x",
+                "--async",
+                extra_env={"TEST_RELAY_KEY": "dummy-key"},
+            )
+            self.assertEqual(rev_res.returncode, 0, rev_res.stderr)
+            self.assertIn("[ASYNC]", rev_res.stdout)
+            self.assertNotIn(".log", rev_res.stdout)
+
+            wait_ok = self.run_cli("wait", tid, "--timeout", "50")
+            self.assertEqual(wait_ok.returncode, 0, wait_ok.stdout + "\n" + wait_ok.stderr)
+            self.assertEqual(wait_ok.stderr, "")
+            self.assertIn("[PASS]", wait_ok.stdout)
+
+            with open(os.path.join(self.home_dir, "tasks", f"{tid}.job.json"), encoding="utf-8") as jf:
+                job_data = json.load(jf)
+            self.assertEqual(job_data["status"], "done")
+            self.assertEqual(job_data["exit_code"], 0)
+
+            # 3) Async scout -> wait returns matching s-... task ID
+            server.scripted_responses = [
+                {
+                    "choices": [{"message": {"role": "assistant", "content": "calc.py 包含 add 与 cube"}}],
+                    "usage": {"prompt_tokens": 180, "completion_tokens": 20},
+                }
+            ]
+            sc_res = self.run_cli(
+                "scout", self.proj_dir, "列出 calc.py 函数", "--async", extra_env={"TEST_RELAY_KEY": "dummy-key"}
+            )
+            self.assertEqual(sc_res.returncode, 0, sc_res.stderr)
+            sid = foreman.re.search(r"Task:\s*(s-[a-zA-Z0-9-]+)", sc_res.stdout).group(1)  # type: ignore[union-attr]
+            sc_wait = self.run_cli("wait", sid, "--timeout", "50")
+            self.assertEqual(sc_wait.returncode, 0, sc_wait.stdout + "\n" + sc_wait.stderr)
+            self.assertIn(f"[SCOUT BRIEF] Task: {sid}", sc_wait.stdout)
+        finally:
+            server.stop()
+
+    def test_10_wait_timeout_exit_124(self) -> None:
+        tasks_folder = os.path.join(self.home_dir, "tasks")
+        os.makedirs(tasks_folder, exist_ok=True)
+        rep_live = os.path.join(tasks_folder, "t-live.report.txt")
+        rep_done = os.path.join(tasks_folder, "t-done.report.txt")
+        with open(rep_live, "w", encoding="utf-8") as f:
+            f.write("")
+        with open(rep_done, "w", encoding="utf-8") as f:
+            f.write("=== [FOREMAN AUDIT REPORT] DONE ===\n")
+
+        foreman.write_json_atomic(
+            os.path.join(tasks_folder, "t-live.job.json"),
+            {
+                "job_id": "t-live",
+                "mode": "dispatch",
+                "status": "running",
+                "pid": os.getpid(),
+                "report_path": rep_live,
+                "started_at": "2026-12-19T18:00:00",
+                "finished_at": None,
+                "exit_code": None,
+            },
+        )
+        foreman.write_json_atomic(
+            os.path.join(tasks_folder, "t-done.job.json"),
+            {
+                "job_id": "t-done",
+                "mode": "dispatch",
+                "status": "done",
+                "pid": os.getpid(),
+                "report_path": rep_done,
+                "started_at": "2026-12-19T18:00:00",
+                "finished_at": "2026-12-19T18:00:05",
+                "exit_code": 0,
+            },
+        )
+
+        # --any returns immediately when at least one job is done
+        t0 = time.time()
+        any_res = self.run_cli("wait", "t-live", "t-done", "--any", "--timeout", "10")
+        self.assertEqual(any_res.returncode, 0, any_res.stderr)
+        self.assertLess(time.time() - t0, 2.0)
+        self.assertIn("[WAIT RESULT] t-done", any_res.stdout)
+        self.assertIn("[STILL RUNNING] t-live", any_res.stdout)
+
+        # Full wait hits timeout and exits 124 with zero stderr noise
+        t1 = time.time()
+        to_res = self.run_cli("wait", "t-live", "--timeout", "2.2")
+        elapsed = time.time() - t1
+        self.assertEqual(to_res.returncode, 124)
+        self.assertGreaterEqual(elapsed, 2.0)
+        self.assertEqual(to_res.stderr, "")
+        self.assertIn("[WAIT TIMEOUT] t-live", to_res.stdout)
+
+    def test_11_wait_detects_crashed_worker(self) -> None:
+        short_proc = subprocess.Popen([sys.executable, "-c", "pass"])
+        short_proc.wait(timeout=10)
+        dead_pid = short_proc.pid
+        # Brief grace wait so OS reaps process handle table entry
+        deadline = time.time() + 3.0
+        while foreman._pid_alive(dead_pid) and time.time() < deadline:
+            time.sleep(0.05)
+        self.assertFalse(foreman._pid_alive(dead_pid))
+
+        tasks_folder = os.path.join(self.home_dir, "tasks")
+        os.makedirs(tasks_folder, exist_ok=True)
+        rep_crash = os.path.join(tasks_folder, "t-crash.report.txt")
+        with open(rep_crash, "w", encoding="utf-8") as f:
+            f.write("")
+        job_file = os.path.join(tasks_folder, "t-crash.job.json")
+        foreman.write_json_atomic(
+            job_file,
+            {
+                "job_id": "t-crash",
+                "mode": "dispatch",
+                "status": "running",
+                "pid": dead_pid,
+                "report_path": rep_crash,
+                "started_at": "2026-12-19T18:00:00",
+                "finished_at": None,
+                "exit_code": None,
+            },
+        )
+
+        res = self.run_cli("wait", "t-crash", "--timeout", "5")
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("后台进程异常退出", res.stdout)
+        with open(job_file, encoding="utf-8") as jf:
+            updated = json.load(jf)
+        self.assertEqual(updated["status"], "crashed")
+
+    def test_12_async_guards(self) -> None:
+        self.assertTrue(foreman._pid_alive(os.getpid()))
+        self.assertFalse(foreman._pid_alive(-1))
+
+        missing = self.run_cli("wait", "t-does-not-exist")
+        self.assertEqual(missing.returncode, 1)
+        self.assertIn("未找到后台任务", missing.stderr)
+
+        self.init_git_repo()
+        self.run_cli("profile", "add-handoff", "doubao")
+        hoff = self.run_cli(
+            "dispatch",
+            self.proj_dir,
+            "Allow-Files: calc.py\n测试 handoff 拒绝 async，禁止误改",
+            "--to",
+            "doubao",
+            "--async",
+        )
+        self.assertEqual(hoff.returncode, 1)
+        self.assertIn("不支持 --async", hoff.stderr)
 
 
 if __name__ == "__main__":

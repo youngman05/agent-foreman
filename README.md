@@ -162,16 +162,19 @@ python foreman.py profile add-cli <name> --driver <acp|claude|codex|agy> [--mode
 python foreman.py profile add-handoff <name> [--label 描述]
 python foreman.py profile set-default [--scout S] [--worker W]
 
-# 1. 只读探路（物理隐藏/拒绝写权限 + 事后快照校验）
-python foreman.py scout <项目目录> "<探路问题或文件>" [--to <成员>] [--copy]
+# 1. 只读探路（物理隐藏/拒绝写权限 + 事后快照校验；加 --async 可后台运行）
+python foreman.py scout <项目目录> "<探路问题或文件>" [--to <成员>] [--copy] [--async]
 
-# 2. 契约派单（支持从 Spec 自动提取 Allow-Files / Forbid-Files / Verify-Cmd）
+# 2. 契约派单（支持从 Spec 自动提取 Allow-Files / Forbid-Files / Verify-Cmd；加 --async 立即返回 Task ID）
 python foreman.py dispatch <项目目录> <Spec文本或文件> \
   [--to <成员>] [--allow f1,f2] [--forbid f3] [--verify "pytest -q"] \
-  [--worktree] [--max-revise 2] [--allow-dirty] [--copy]
+  [--worktree] [--max-revise 2] [--allow-dirty] [--copy] [--async]
 
 # 3. 原会话打回重改（超出 max-revise 自动触发熔断拦截）
-python foreman.py revise <task_id> "<修改意见或文件>" [--verify "pytest -q"] [--copy] [--force]
+python foreman.py revise <task_id> "<修改意见或文件>" [--verify "pytest -q"] [--copy] [--force] [--async]
+
+# 3b. 静默阻塞等待后台任务（等待期间零输出防主脑轮询烧额度，交卷后一次性输出完整审计报告）
+python foreman.py wait <task_id...> [--timeout 540] [--any]
 
 # 4. 网页/桌面端回复补丁回填与验收
 python foreman.py apply <task_id> [--from-clipboard | --reply-file <文件路径>]
