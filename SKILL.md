@@ -1,6 +1,6 @@
 ---
 name: agent-foreman
-description: 主从契约式 AI 调度与验收台。让你当前使用的旗舰大模型（如 GPT-6.3 Astra、Claude Fable 5.2、Gemini）担任总工程师（Foreman），只负责架构决策、编写详尽避坑契约（Spec）与审查真实 Git Diff；将代码探路、多轮试错编码与跑测试脏活派发给低成本快模型或账号态客户端（支持 API 中转直连、ACP 账号态如 Gemini CLI/OpenCode、本地 CLI 及豆包桌面端剪贴板工单桥接）。当用户要求“总控派活”“让便宜模型去写”“派工兵实现”“用豆包/Flash跑这块”“多模型主从调度”或管理 foreman 配置时触发。
+description: 主从契约式 AI 调度、验收与多阶段无人巡航台。当用户要求“总控派活”“派工兵实现”“用Flash/便宜模型去写”“无人巡航/无人值守”“从 Phase/face X 一路自动跑到结束”“后台连续跑完所有阶段”或管理 foreman 配置时触发：让旗舰模型只做架构拆解、写避坑 Spec 与审真实 Git Diff，把探路、多轮试错编码与单测隔离给便宜工兵，支持静默休眠 wait 与按 task_plan.md 每阶段换全新会话自动接力巡航。
 ---
 
 # Agent-Foreman 总控工程师（Foreman）作业规范
@@ -43,14 +43,17 @@ description: 主从契约式 AI 调度与验收台。让你当前使用的旗舰
        - 若工具为 V8 JS 编排器 `exec`：首行写 `// @exec: {"yield_time_ms": 300000, "max_output_tokens": 12000}`，并在同一段 JS 内用 `while (r.session_id !== undefined) { r = await tools.write_stdin({session_id: r.session_id, chars: "", yield_time_ms: 300000}); out += r.output; }` 本地等完再 `text(out)`；若 `exec` 返回 `cell_id`，调 `wait` 工具时显式传 `yield_time_ms: 300000`。
      - **Claude Code / Antigravity**：将 `foreman.py wait <task_id>` 设为后台命令运行后立即结束当前回复，等系统完成通知自动唤醒，禁止主动轮询。
 
-## 超长周期无人巡航（`cruise` 分阶段换新脑 + 工兵自动替补）
+## 超长周期无人巡航（桌面端自然语言一键触发 `cruise`）
 
-面对 **10～30+ 个模块的超长周期项目**，在同一个总控对话里连续审阅几十轮 Diff 仍会导致主脑上下文累积膨胀，且半夜单一工兵可能撞上额度耗尽或限流：
-- **工兵故障自动转移**：运行 `python <目录>/foreman.py profile set-default --fallbacks <备胎1,备胎2>`，当主力工兵遇到 HTTP 402/403 余额不足、429 限流或服务超时且尚未污染工作区时，调度台自动无缝切到替补工兵继续施工。
-- **`1 Phase = 1 全新总控会话` 无人巡航**：运行 `python <目录>/foreman.py cruise <项目目录> [总体目标或需求文件] [--lead codex] [--verify "<总测试命令>"] [--async]`：
-  1. 若仓库尚无 `task_plan.md`，先拉起一次总控拆解出 `### Phase 1..N`；
-  2. 随后每推进 1 个 Phase 都拉起**全新的干净总控进程**（只读 `task_plan.md` / `findings.md` / `progress.md`，彻底清零前序阶段已完结的旧 Diff 历史），内部自动按 `--async` + `wait` 派工兵施工验收、更新阶段状态并自动创建 Git 检查点提交；
-  3. 若某一阶段连续重试超限自动触发熔断停机，全部阶段完成后在外部独立跑通 `--verify` 总回归测试才交卷。
+当用户在桌面端用自然语言吩咐**“启动无人值守巡航 / 从 Phase（语音常识别为 face）X 一路自动跑到结束 / 后台不停跑完所有阶段”**时，**无需用户提供 Python 命令，由你直接代为拼装并拉起 `cruise` 守护进程**（切勿在当前单个聊天窗口里硬撑跑完十几个阶段）：
+1. **起飞前自动整备**：若工作区有已验证通过但未提交的改动，先 `git commit` 保存基线检查点；根据用户指定的起始阶段加上 `--from-phase <N>`，若涉及远端 GPU/集群长耗时训练则加上 `--phase-timeout 240`（4 小时/阶段）及 `--verify "<本地回归测试命令>"`。
+2. **三端桌面宿主防断连启动姿势（必看，防宿主关闭单次命令时误杀子进程）**：
+   - **Antigravity 桌面端**：调用 `run_command`（设 `IsDaemon=true`）直接运行同步命令 `python <目录>/foreman.py cruise <项目目录> --lead codex [--from-phase N] [--phase-timeout 240] [--verify "..."]`（**勿加 `--async`**），启动后立即结束当前回复，0 Token 等待后台完成通知。
+   - **Claude Code 桌面端 / CLI**：调用 Bash 工具（设 `run_in_background: true`）直接运行上述同步 `cruise` 命令（勿加 `--async`），启动后立即结束回复等完成通知。
+   - **Codex 桌面端（GPT-6.3 Astra）**：
+     - 中短途巡航（预计 ≤1 小时）：运行 `cruise ... --async` 后紧接 `foreman.py wait <cruise_id> --timeout 3600`（配合 `yield_time_ms: 300000` 静默收卷汇报）；
+     - 数小时通宵巡航（如多阶段 GPU 训练）：用 `Start-Process powershell -WindowStyle Minimized -WorkingDirectory "<项目目录>" -ArgumentList "-NoExit","-Command","python '<目录>/foreman.py' cruise . --lead codex --from-phase N --phase-timeout 240"` 拉起独立最小化守护窗口后立即结束当前聊天回合（聊天端 **0 Token**，任务栏窗口随时可点开看实时阶段进度）。
+3. **工兵故障自动转移**：通过 `profile set-default --fallbacks <备胎1,备胎2>` 配置替补链，主力工兵遇 402/403 余额不足或 429 限流时自动无缝切换。
 
 ## 与文件式记忆系统（PWF）的并行分工
 
