@@ -1204,6 +1204,8 @@ def call_api_driver(
                 raise ForemanError(f"API 未返回 choices: {json.dumps(resp, ensure_ascii=False)[:300]}", 2)
             msg = choices[0].get("message") or {}
             assistant_entry: dict[str, Any] = {"role": "assistant", "content": msg.get("content") or ""}
+            if "reasoning_content" in msg and msg["reasoning_content"] is not None:
+                assistant_entry["reasoning_content"] = msg["reasoning_content"]
             tool_calls = msg.get("tool_calls") or []
             if tool_calls:
                 assistant_entry["tool_calls"] = tool_calls
