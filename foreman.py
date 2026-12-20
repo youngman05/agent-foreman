@@ -3436,7 +3436,7 @@ def format_cruise_dashboard(
 ) -> str:
     tl, vl, bl, hl = ("╭", "│", "╰", "─") if unicode_ui else ("+", "|", "+", "-")
     mark_done = "✓" if unicode_ui else "x"
-    done_cnt = sum(1 for p in phases if p.get("status") == "complete")
+    done_cnt = sum(1 for p in phases if p.get("status") == "complete" and not _is_phase_blocked(p))
     total_cnt = len(phases)
     bar = format_progress_bar(done_cnt, total_cnt, width=20, unicode_ui=unicode_ui)
 
@@ -3467,7 +3467,9 @@ def format_cruise_dashboard(
     for p in phases:
         hdr = str(p.get("header") or "")
         st = p.get("status")
-        if st == "complete":
+        if _is_phase_blocked(p):
+            mark = "!"
+        elif st == "complete":
             mark = mark_done
         elif hdr == active_header or (not active_header and st == "in_progress"):
             mark = ">"
@@ -3795,18 +3797,46 @@ PHASE_STATUS_LINE_RE = re.compile(
     r"(?:\*\*(?:Status|状态)\s*[:：]?\*\*\s*[:：]?|(?:^|\n)\s*[-*]?\s*(?:Status|状态)\s*[:：])\s*`?([A-Za-z_\-\u4e00-\u9fa5]+)`?",
     re.I,
 )
-PHASE_BRACKET_RE = re.compile(r"\[(complete|completed|done|skipped|in_progress|in-progress|pending|todo|已完成|进行中|待办)\]", re.I)
+PHASE_BRACKET_RE = re.compile(
+    r"\[(complete|completed|done|skipped|in_progress|in-progress|pending|todo|blocked|negative|gate_failed|failed|fail|已完成|完成|进行中|待办|阻塞|负结果|门禁未过|失败)\]",
+    re.I,
+)
+PHASE_GATE_LINE_RE = re.compile(
+    r"(?:\*\*(?:Gate|门禁)\s*[:：]?\*\*\s*[:：]?|(?:^|\n)\s*[-*]?\s*(?:Gate|门禁)\s*[:：])\s*`?([A-Za-z_\-\u4e00-\u9fa5]+)`?",
+    re.I,
+)
 
 
 def _normalize_phase_status(token: str) -> Optional[str]:
     low = token.strip().lower()
     if low in ("complete", "completed", "done", "skipped", "pass", "passed", "已完成", "完成", "跳过"):
         return "complete"
+    if low in ("blocked", "negative", "gate_failed", "failed", "fail", "阻塞", "负结果", "门禁未过", "失败"):
+        return "blocked"
     if low in ("in_progress", "in-progress", "active", "running", "working", "进行中"):
         return "in_progress"
     if low in ("pending", "todo", "not_started", "waiting", "待办", "未开始"):
         return "pending"
     return None
+
+
+def _normalize_phase_gate(token: str) -> Optional[str]:
+    low = token.strip().lower()
+    if low in ("pass", "passed", "ok", "通过"):
+        return "pass"
+    if low in ("fail", "failed", "negative", "未通过", "门禁未过", "失败", "负结果"):
+        return "fail"
+    if low in ("blocked", "阻塞"):
+        return "blocked"
+    if low in ("pending", "todo", "waiting", "待验证", "待办", "未开始"):
+        return "pending"
+    if low in ("na", "n/a", "none", "无", "不适用"):
+        return "na"
+    return None
+
+
+def _is_phase_blocked(phase: dict[str, Any]) -> bool:
+    return phase.get("status") == "blocked" or phase.get("gate") in ("fail", "blocked")
 
 
 ARCHIVE_HEADING_RE = re.compile(r"(?:历史|归档|archive|historical|legacy)", re.I)
@@ -3862,12 +3892,17 @@ def parse_task_plan_phases(plan_text: str, *, from_phase: Optional[int] = None) 
                 status = "complete"
             elif checked > 0 and unchecked > 0:
                 status = "in_progress"
+        gate: Optional[str] = None
+        gm = PHASE_GATE_LINE_RE.search(body)
+        if gm:
+            gate = _normalize_phase_gate(gm.group(1))
         phases.append(
             {
                 "num": len(phases) + 1,
                 "label_num": label_num,
                 "header": header_title,
                 "status": status or "pending",
+                "gate": gate,
                 "body": body,
             }
         )
@@ -3930,7 +3965,8 @@ def build_cruise_bootstrap_prompt(
         "请在本轮会话中**只完成架构摸底与阶段规划（禁止在本轮直接开始写业务代码）**：\n"
         f"1. 如对代码库结构不熟悉，可调用 `\"{sys.executable}\" \"{foreman_script}\" scout . \"<探路问题>\" --me {lead_name}` 快速摸清目录与关键文件。\n"
         f"2. 在项目根目录创建 `{plan_rel}`、`findings.md`、`progress.md`：\n"
-        f"   - `{plan_rel}` 必须将总体目标拆分为 2～10 个边界清晰、可独立验证的阶段，每个阶段标题格式严格使用 `### Phase N: <阶段名>`，并在阶段末尾包含 `- **Status:** pending`（将 `Phase 1` 标为 `- **Status:** in_progress`）。\n"
+        f"   - `{plan_rel}` 必须将总体目标拆分为 2～10 个边界清晰、可独立验证的阶段，每个阶段标题格式严格使用 `### Phase N: <阶段名>`，并在阶段末尾包含 `- **Status:** pending`（将 `Phase 1` 标为 `- **Status:** in_progress`）与 `- **Gate:** pending`（纯工程、无物理/外部实验门禁的阶段写 `- **Gate:** na`）。\n"
+        f"   - 对涉及 GPU / 仿真 / 外部实验的阶段，必须将配额拆分为两栏：`诊断配额`（用于定位根因）与 `修复复验配额`（定位出明确代码/参数/契约 bug 后，允许自动执行最多 3 轮“查→改→复验”闭环，不得把明确 bug 卡在复验门外）。\n"
         + (f"   - 总体回归验证命令为：`{verify_cmd}`，请在规划各阶段验收标准时对齐。\n" if verify_cmd else "")
         + "3. 写完三份规划记忆文件后立即输出 `[PLAN READY]` 并结束当前会话（禁止向人类提问；后续每个 Phase 会由全新的干净总控会话逐一接力执行，确保零上下文膨胀）。\n"
     )
@@ -3966,7 +4002,10 @@ def build_cruise_phase_prompt(
         f"   - 其余编码与单测任务必须写明包含 `Allow-Files` / `Forbid-Files` / `Verify-Cmd` 的高密度 Spec 到 `{specs_dir}`，调用 `dispatch . <spec文件> --me {lead_name} --async`（若工作区已有未提交改动则加 `--worktree`，验收后运行 `worktree accept <id>`）后台派给便宜工兵，再用 `wait <task_id>` 静默阻塞收卷（禁止轮询日志）。\n"
         "   - 对工兵交卷报告执行零信任 Diff 审计；若有缺陷用 `revise <task_id> \"<指令>\" --async` + `wait` 打回（最多 2 次，超限由你亲自改完最后 10% 收尾）。\n"
         + (f"4. 阶段完成前请确保验证通过（全局参考验证命令: `{verify_cmd}`）。\n" if verify_cmd else "4. 阶段完成前请确保本阶段相关单元/集成测试真实跑通。\n")
-        + f"5. **状态落盘交棒（必做）**：确认代码与测试全部通过后，增量更新 `{plan_rel}` 将 `{target_phase['header']}` 的 `**Status:**` 改为 `complete`（若有下一阶段可标为 `in_progress`），并将关键发现与本阶段变更摘要分别追加到 `findings.md` 和 `progress.md`，最后输出 `[PHASE COMPLETE]` 立即结束会话。\n"
+        + f"   - **自动闭环自愈纪律（第 {attempt_no}/{max_attempts} 轮）**：若测试或实验未通过且根因可通过代码/参数/契约修复解决，禁止只写诊断报告就止损——必须由你定位根因、给出修改方案、派工兵改代码并执行最小复验；若本轮仍未过关且 `attempt_no < {max_attempts}`，将已尝试内容与下一轮排查方向追加进 `findings.md` / `progress.md`，保持 `**Status:** in_progress` 交给下一轮自动续修（第 {max_attempts} 轮前调度台会自动触发第二大脑盲审协助破局）。\n"
+        + f"5. **状态落盘交棒（必做）**：\n"
+        + f"   - 仅当工程交付完成 **且** 本阶段验收门禁真正通过（或明确无门禁 `Gate: na`）时，才允许将 `{target_phase['header']}` 的 `**Status:**` 改为 `complete`、`**Gate:**` 改为 `pass`（或 `na`），同步追加 `findings.md` 与 `progress.md`，输出 `[PHASE COMPLETE]` 结束会话。\n"
+        + f"   - 只有当连续 {max_attempts} 轮自愈闭环仍未通过，或确认遇到代码无法解决的硬阻塞（如硬件/几何死锁、外部环境不可用、授权复验配额彻底耗尽）时，才允许将 `**Status:**` 改为 `blocked`、`**Gate:**` 改为 `fail`（或 `blocked`），并在 `findings.md` 写清根因证据、最小解锁动作与所需条件，输出 `[PHASE BLOCKED]` 结束会话（严禁伪装成 `complete`）。\n"
     )
 
 
@@ -4014,7 +4053,7 @@ def cmd_cruise(args: list[str]) -> None:
     if os.environ.get(CRUISE_GUARD_ENV):
         raise ForemanError("拒绝执行：当前会话已处于 `cruise` 无人巡航总控内部，严禁嵌套调用 `cruise`。", 5)
     raw_args = list(args)
-    switched = pop_flags(args, "--no-commit", "--verify-each", "--async", "--no-consult")
+    switched = pop_flags(args, "--no-commit", "--verify-each", "--async", "--no-consult", "--continue-on-negative")
     opts = pop_options(
         args,
         "--lead",
@@ -4032,7 +4071,7 @@ def cmd_cruise(args: list[str]) -> None:
     if len(args) not in (1, 2) or not os.path.isdir(args[0]):
         raise ForemanError(
             "用法: cruise <项目目录> [总体目标文本或需求文件] [--lead codex] [--consultant <顾问>] [--no-consult] "
-            "[--plan task_plan.md] [--verify \"pytest -q\"] [--max-phases 30] [--max-retries 2] [--no-commit] [--async]",
+            "[--plan task_plan.md] [--verify \"pytest -q\"] [--max-phases 30] [--max-retries 2] [--no-commit] [--continue-on-negative] [--async]",
             1,
         )
     work_dir = os.path.realpath(args[0])
@@ -4172,11 +4211,77 @@ def cmd_cruise(args: list[str]) -> None:
                     f"{c_res['answer'][:1500]}"
                 )
 
+    continue_on_negative = "continue_on_negative" in switched
+
+    def _halt_on_blocked_phase(blocked_phase: dict[str, Any], phases_snapshot: list[dict[str, Any]], *, source: str) -> None:
+        nonlocal consult_count
+        bp_num = int(blocked_phase["num"])
+        bp_hdr = str(blocked_phase["header"])
+        bp_st = blocked_phase.get("status")
+        bp_gate = blocked_phase.get("gate") or "none"
+        saved_sha = ""
+        if "no_commit" not in switched:
+            saved_sha = _git_auto_commit_phase(work_dir, f"chore(cruise): blocked at {bp_hdr}")
+            if saved_sha:
+                commits.append(f"{saved_sha} (blocked: {bp_hdr})")
+        c_summary = ""
+        if consultant_chain and bp_num not in consulted_phases:
+            consulted_phases.add(bp_num)
+            prog_tail = ""
+            prog_path = os.path.join(work_dir, "progress.md")
+            if os.path.isfile(prog_path):
+                with open(prog_path, encoding="utf-8", errors="replace") as prf:
+                    prog_tail = "\n".join(prf.read().splitlines()[-25:])
+            repo_facts = _collect_blind_repo_facts(work_dir, include_diff=True)
+            facts = (
+                f"阶段要求（{bp_hdr}）：\n{blocked_phase.get('body', '')}\n\n"
+                f"客观现状：{source} 检测到阻断状态（status={bp_st}, gate={bp_gate}），巡航已暂停以防后续阶段空跑。\n\n"
+                + (f"{repo_facts}\n\n" if repo_facts else "")
+                + (f"progress.md 末尾摘要：\n{prog_tail}" if prog_tail else "")
+            )
+            c_res = run_blind_consult_chain(
+                consultant_chain,
+                work_dir=work_dir,
+                reason=f"阶段阻断停机盲审：{bp_hdr}",
+                facts=facts,
+                task_id=cruise_id,
+                specs_dir=specs_dir,
+                tag=f"phase-{bp_num}-blocked",
+            )
+            if c_res:
+                consult_count += 1
+                c_summary = f"第二大脑诊断（{c_res['consultant']}，全文见 {c_res['report_file']}）：\n{c_res['answer'][:1500]}"
+        print(
+            format_cruise_dashboard(
+                phases_snapshot,
+                cruise_id=cruise_id,
+                lead_label=lead_label,
+                consult_note=consult_note,
+                active_header=bp_hdr,
+                elapsed_sec=time.time() - started_all,
+                title="Agent-Foreman 无人巡航阻断停机",
+                unicode_ui=_stream_supports_unicode(sys.stdout),
+            )
+        )
+        print(f"=== [FOREMAN CRUISE BLOCKED] Cruise: {cruise_id} | Lead: {lead_name} ===")
+        print(f"阻断阶段: `{bp_hdr}` (status={bp_st}, gate={bp_gate})")
+        if saved_sha:
+            print(f"诊断现场已存档提交: {saved_sha}")
+        if c_summary:
+            print(c_summary)
+        print("已停止后续阶段执行，避免在门禁未通过的情况下空跑。如需强行跳过并继续，请显式传入 `--continue-on-negative`。")
+        sys.exit(4)
+
     while rounds_ran < max_phases:
         with open(plan_full, encoding="utf-8") as pf:
             phases = parse_task_plan_phases(pf.read(), from_phase=from_phase)
         if not phases:
             raise ForemanError(f"`{plan_rel_norm}` 中的 Phase 章节在运行中被清空，巡航中止。", 3)
+
+        if not continue_on_negative:
+            pre_blocked = next((p for p in phases if _is_phase_blocked(p)), None)
+            if pre_blocked is not None:
+                _halt_on_blocked_phase(pre_blocked, phases, source="启动/续跑检查")
 
         target = next((p for p in phases if p["status"] == "in_progress"), None) or next(
             (p for p in phases if p["status"] == "pending"), None
@@ -4256,14 +4361,19 @@ def cmd_cruise(args: list[str]) -> None:
         with open(plan_full, encoding="utf-8") as pf:
             after_phases = parse_task_plan_phases(pf.read(), from_phase=from_phase)
         updated_target = next((p for p in after_phases if p["num"] == pnum), None)
+        if updated_target and _is_phase_blocked(updated_target):
+            if not continue_on_negative:
+                _halt_on_blocked_phase(updated_target, after_phases, source=f"第 {attempts[pnum]} 轮总控执行后")
+            info_log(f"警告：{target['header']} 为阻断/负结果，因 `--continue-on-negative` 继续下一阶段")
+            continue
         if not updated_target or updated_target["status"] != "complete":
             cur_status = updated_target["status"] if updated_target else "missing"
             note = (
                 f"上一轮会话结束时 `{plan_rel_norm}` 中该阶段状态仍为 `{cur_status}`，"
-                "请核查遗留工作并在验收通过后将其 `**Status:**` 更新为 `complete`。"
+                "请继续排查根因、派工兵修复并执行最小复验；确认通过后再更新 `**Status:** complete` 与 `**Gate:** pass`。"
             )
             if attempts[pnum] <= max_retries:
-                if consultant_chain and pnum not in consulted_phases:
+                if consultant_chain and pnum not in consulted_phases and attempts[pnum] >= max_retries:
                     consulted_phases.add(pnum)
                     prog_tail = ""
                     prog_path = os.path.join(work_dir, "progress.md")
@@ -4304,7 +4414,7 @@ def cmd_cruise(args: list[str]) -> None:
                 with open(plan_full, encoding="utf-8") as pf:
                     raw_plan = pf.read()
                 v_note = f"阶段外部独立验证 `{verify_cmd}` 失败:\n{v_each['summary']}"
-                if attempts[pnum] <= max_retries and consultant_chain and pnum not in consulted_phases:
+                if attempts[pnum] <= max_retries and attempts[pnum] >= max_retries and consultant_chain and pnum not in consulted_phases:
                     consulted_phases.add(pnum)
                     repo_facts = _collect_blind_repo_facts(work_dir, include_diff=True)
                     c_res = run_blind_consult_chain(
@@ -4339,7 +4449,11 @@ def cmd_cruise(args: list[str]) -> None:
             info_log(f"已完成：{target['header']}（用时 {_format_duration(phase_dur)}）")
     else:
         with open(plan_full, encoding="utf-8") as pf:
-            rem = [p for p in parse_task_plan_phases(pf.read(), from_phase=from_phase) if p["status"] != "complete"]
+            rem = [
+                p
+                for p in parse_task_plan_phases(pf.read(), from_phase=from_phase)
+                if p["status"] != "complete" and not (continue_on_negative and _is_phase_blocked(p))
+            ]
         if rem:
             print(f"=== [FOREMAN CRUISE LIMIT REACHED] Cruise: {cruise_id} ===")
             print(f"已达到 `--max-phases {max_phases}` 轮次上限，尚有 {len(rem)} 个阶段未完成。")
@@ -4398,7 +4512,7 @@ def cmd_cruise(args: list[str]) -> None:
 
     with open(plan_full, encoding="utf-8") as pf:
         final_phases = parse_task_plan_phases(pf.read(), from_phase=from_phase)
-    done_cnt = sum(1 for p in final_phases if p["status"] == "complete")
+    done_cnt = sum(1 for p in final_phases if p["status"] == "complete" and not _is_phase_blocked(p))
     total_dur = round(time.time() - started_all, 1)
 
     print(

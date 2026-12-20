@@ -1661,6 +1661,241 @@ if __name__ == "__main__":
         self.assertIn("read_file", bp)
         self.assertIn("禁止开场白", bp)
 
+    def test_20_cruise_gate_blocking_and_three_round_self_heal(self) -> None:
+        # 1) Parsing statuses, gates, and legacy compatibility
+        sample_plan = (
+            "# Plan\n"
+            "### Phase 1: Legacy\n- **Status:** complete\n\n"
+            "### Phase 2: Bench\n- **Status:** complete\n- **Gate:** fail\n\n"
+            "### Phase 3: R1\n- **Status:** 负结果\n\n"
+            "### Phase 4: Delivery\n- **Status:** pending\n- **Gate:** na\n"
+        )
+        parsed = foreman.parse_task_plan_phases(sample_plan)
+        self.assertEqual([p["status"] for p in parsed], ["complete", "complete", "blocked", "pending"])
+        self.assertEqual([p["gate"] for p in parsed], [None, "fail", None, "na"])
+        self.assertEqual([foreman._is_phase_blocked(p) for p in parsed], [False, True, True, False])
+
+        # Dashboard marks blocked phases with [!] and excludes them from done_cnt
+        dash = foreman.format_cruise_dashboard(parsed, unicode_ui=False)
+        self.assertIn("1/4 (25%)", dash)
+        self.assertIn("[!] Phase 2: Bench", dash)
+        self.assertIn("[!] Phase 3: R1", dash)
+
+        # Prompts describe diagnostic/fix-retest split and self-healing vs blocked contract
+        boot_p = foreman.build_cruise_bootstrap_prompt(
+            work_dir=self.proj_dir,
+            plan_rel="task_plan.md",
+            goal_text="test goal",
+            verify_cmd="pytest -q",
+            lead_name="lead-astra",
+        )
+        self.assertIn("**Gate:**", boot_p)
+        self.assertIn("修复复验配额", boot_p)
+        phase_p = foreman.build_cruise_phase_prompt(
+            work_dir=self.proj_dir,
+            plan_rel="task_plan.md",
+            target_phase=parsed[0],
+            total_phases=4,
+            attempt_no=1,
+            max_attempts=3,
+            verify_cmd="pytest -q",
+            lead_name="lead-astra",
+            specs_dir=self.temp_root,
+            last_note="",
+        )
+        self.assertIn("自动闭环自愈纪律（第 1/3 轮）", phase_p)
+        self.assertIn("[PHASE BLOCKED]", phase_p)
+
+        self.init_git_repo()
+        server = _MockLLMServer()
+        base_url = server.start()
+        try:
+            for name, mod in (("lead-astra", "gpt-6.3-astra"), ("fable-brain", "claude-fable-5-2")):
+                self.assertEqual(
+                    self.run_cli(
+                        "profile",
+                        "add-api",
+                        name,
+                        "--protocol",
+                        "openai",
+                        "--base-url",
+                        base_url,
+                        "--model",
+                        mod,
+                        "--api-key-env",
+                        "TEST_RELAY_KEY",
+                    ).returncode,
+                    0,
+                )
+            self.assertEqual(
+                self.run_cli("profile", "set-default", "--consultant", "fable-brain").returncode,
+                0,
+            )
+
+            plan_path = os.path.join(self.proj_dir, "task_plan.md")
+
+            # 2) Default 3-round self-heal: rounds 1 & 2 run solo, blind consult fires before round 3
+            with open(plan_path, "w", encoding="utf-8") as pf:
+                pf.write("# Plan\n### Phase 1: Self Heal\n- **Status:** in_progress\n- **Gate:** pending\n")
+            plan_p1_done = "# Plan\n### Phase 1: Self Heal\n- **Status:** complete\n- **Gate:** pass\n"
+            server.scripted_responses = [
+                # Round 1: still fixing (no blind consult yet)
+                {"choices": [{"message": {"role": "assistant", "content": "attempt 1 investigating"}}], "usage": {"prompt_tokens": 50, "completion_tokens": 10}},
+                # Round 2: still fixing -> triggers blind consult before round 3
+                {"choices": [{"message": {"role": "assistant", "content": "attempt 2 fixing"}}], "usage": {"prompt_tokens": 60, "completion_tokens": 10}},
+                # Second-brain blind review before round 3
+                {"choices": [{"message": {"role": "assistant", "content": "ROUND3_HINT: fix threshold"}}], "usage": {"prompt_tokens": 70, "completion_tokens": 15}},
+                # Round 3: writes complete + gate pass
+                {
+                    "choices": [
+                        {
+                            "message": {
+                                "role": "assistant",
+                                "content": "",
+                                "tool_calls": [
+                                    {
+                                        "id": "r3_done",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "write_file",
+                                            "arguments": json.dumps({"path": "task_plan.md", "content": plan_p1_done}),
+                                        },
+                                    }
+                                ],
+                            }
+                        }
+                    ],
+                    "usage": {"prompt_tokens": 90, "completion_tokens": 15},
+                },
+                {"choices": [{"message": {"role": "assistant", "content": "[PHASE COMPLETE]"}}], "usage": {"prompt_tokens": 100, "completion_tokens": 10}},
+            ]
+            cr_heal = self.run_cli(
+                "cruise",
+                self.proj_dir,
+                "--lead",
+                "lead-astra",
+                "--no-commit",
+                extra_env={"TEST_RELAY_KEY": "dummy-key"},
+            )
+            self.assertEqual(cr_heal.returncode, 0, cr_heal.stdout + "\n" + cr_heal.stderr)
+            self.assertEqual(
+                [r["body"]["model"] for r in server.requests],
+                ["gpt-6.3-astra", "gpt-6.3-astra", "claude-fable-5-2", "gpt-6.3-astra", "gpt-6.3-astra"],
+            )
+            self.assertIn("ROUND3_HINT", json.dumps(server.requests[3]["body"]["messages"], ensure_ascii=False))
+
+            # 3) Status complete + Gate fail must halt with exit 4, auto-commit checkpoint, trigger 1 consult, and NOT start Phase 2
+            server.requests.clear()
+            with open(plan_path, "w", encoding="utf-8") as pf:
+                pf.write(
+                    "# Plan\n"
+                    "### Phase 1: Physical Gate\n- **Status:** in_progress\n- **Gate:** pending\n\n"
+                    "### Phase 2: Downstream\n- **Status:** pending\n- **Gate:** pending\n"
+                )
+            subprocess.run(["git", "add", "task_plan.md"], cwd=self.proj_dir, check=True)
+            subprocess.run(["git", "commit", "-m", "chore: seed gate plan"], cwd=self.proj_dir, check=True, stdout=subprocess.DEVNULL)
+            plan_gate_fail = (
+                "# Plan\n"
+                "### Phase 1: Physical Gate\n- **Status:** complete\n- **Gate:** fail\n\n"
+                "### Phase 2: Downstream\n- **Status:** pending\n- **Gate:** pending\n"
+            )
+            server.scripted_responses = [
+                {
+                    "choices": [
+                        {
+                            "message": {
+                                "role": "assistant",
+                                "content": "",
+                                "tool_calls": [
+                                    {
+                                        "id": "g_fail",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "write_file",
+                                            "arguments": json.dumps({"path": "task_plan.md", "content": plan_gate_fail}),
+                                        },
+                                    }
+                                ],
+                            }
+                        }
+                    ],
+                    "usage": {"prompt_tokens": 50, "completion_tokens": 10},
+                },
+                {"choices": [{"message": {"role": "assistant", "content": "[PHASE BLOCKED]"}}], "usage": {"prompt_tokens": 50, "completion_tokens": 5}},
+                {"choices": [{"message": {"role": "assistant", "content": "BLOCKED_HINT: geometric clearance"}}], "usage": {"prompt_tokens": 60, "completion_tokens": 10}},
+            ]
+            cr_blk = self.run_cli(
+                "cruise",
+                self.proj_dir,
+                "--lead",
+                "lead-astra",
+                extra_env={"TEST_RELAY_KEY": "dummy-key"},
+            )
+            self.assertEqual(cr_blk.returncode, 4, cr_blk.stdout + "\n" + cr_blk.stderr)
+            self.assertIn("[FOREMAN CRUISE BLOCKED]", cr_blk.stdout)
+            self.assertIn("BLOCKED_HINT", cr_blk.stdout)
+            self.assertEqual([r["body"]["model"] for r in server.requests], ["gpt-6.3-astra", "gpt-6.3-astra", "claude-fable-5-2"])
+            git_log = subprocess.run(["git", "log", "-n", "1", "--pretty=%s"], cwd=self.proj_dir, capture_output=True, text=True, check=True)
+            self.assertIn("chore(cruise): blocked at Phase 1: Physical Gate", git_log.stdout)
+
+            # 4) Resume guard blocks already-blocked plan; --continue-on-negative skips to Phase 2
+            server.requests.clear()
+            cr_resume = self.run_cli(
+                "cruise",
+                self.proj_dir,
+                "--lead",
+                "lead-astra",
+                "--no-consult",
+                "--no-commit",
+                extra_env={"TEST_RELAY_KEY": "dummy-key"},
+            )
+            self.assertEqual(cr_resume.returncode, 4, cr_resume.stdout + "\n" + cr_resume.stderr)
+            self.assertEqual(len(server.requests), 0)
+
+            plan_p2_done = (
+                "# Plan\n"
+                "### Phase 1: Physical Gate\n- **Status:** complete\n- **Gate:** fail\n\n"
+                "### Phase 2: Downstream\n- **Status:** complete\n- **Gate:** pass\n"
+            )
+            server.scripted_responses = [
+                {
+                    "choices": [
+                        {
+                            "message": {
+                                "role": "assistant",
+                                "content": "",
+                                "tool_calls": [
+                                    {
+                                        "id": "p2_ok",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "write_file",
+                                            "arguments": json.dumps({"path": "task_plan.md", "content": plan_p2_done}),
+                                        },
+                                    }
+                                ],
+                            }
+                        }
+                    ],
+                    "usage": {"prompt_tokens": 50, "completion_tokens": 10},
+                },
+                {"choices": [{"message": {"role": "assistant", "content": "[PHASE COMPLETE]"}}], "usage": {"prompt_tokens": 50, "completion_tokens": 5}},
+            ]
+            cr_skip = self.run_cli(
+                "cruise",
+                self.proj_dir,
+                "--lead",
+                "lead-astra",
+                "--no-consult",
+                "--no-commit",
+                "--continue-on-negative",
+                extra_env={"TEST_RELAY_KEY": "dummy-key"},
+            )
+            self.assertEqual(cr_skip.returncode, 0, cr_skip.stdout + "\n" + cr_skip.stderr)
+            self.assertIn("阶段完成度: 1 / 2", cr_skip.stdout)
+        finally:
+            server.stop()
+
 
 if __name__ == "__main__":
     unittest.main()
