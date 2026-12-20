@@ -64,10 +64,13 @@ description: 主从契约式 AI 调度、验收与多阶段无人巡航台。当
    - 默认 `--max-retries 2`（每个阶段最多 **3 轮**“查原因 → 派工兵改 → 复验”闭环）：前 2 轮由主总控独立修复复验，仍未收敛时自动拉起第二大脑盲审再进行第 3 轮；涉及 GPU/外部实验的 `task_plan.md` 阶段应拆分 `诊断配额` 与 `修复复验配额`，避免明确 bug 被卡在复验门外。
    - 只有连续 3 轮仍未通过，或确认遇到代码无法解决的硬阻塞（如硬件/几何死锁），总控才标 `**Status:** blocked` + `**Gate:** fail`（无外部/物理门禁的阶段标 `**Gate:** na`）。`cruise` 检测到 `blocked` / `negative` / `Gate: fail` 后会先自动存档现场并触发 1 次盲审，随后以 **`exit 4` 立即停机**（看板标记 `[!]`），防止后续阶段空跑；确需跳过强跑时显式加 `--continue-on-negative`。
 
-## 与文件式记忆系统（PWF）的并行分工
+## 与 ContextMemory 三件套的并行分工（原 PWF）
 
-当项目根目录使用 `task_plan.md`、`progress.md`、`findings.md` 维护上下文记忆时：
+当项目根目录使用 `task_plan.md`、`progress.md`、`findings.md` 维护 ContextMemory 上下文记忆时：
 - **单写者原则**：这三份文件归你（总控 Foreman）独家读写；`foreman.py` 已内置脏目录豁免（即使三份记忆文件未提交也可直接 `dispatch`）、工兵默认禁写黑名单保护，且审计 Diff 仅提取工兵实际触碰的业务文件，不会混入你的未提交记忆笔记。
+- **阶段双向锚点**：可在 `task_plan.md` 每个 Phase 下可选填写 `- **Verify:** <命令>` 与 `- **Allow-Scope:** <范围>`；派单时可传 `--phase N`（不传时自动绑定当前 `in_progress` 阶段），账本会按项目+阶段聚合派单/打回/未过/耗时，供 `foreman.py status` 展示。
+- **盲审上下文**：`cruise` 触发阻断停机、重试防死循环或 `verify_each` 失败盲审时，会自动附带只读隔离标记（`---BEGIN MEMORY DATA ...---`）包裹的 `findings.md` 摘录与 `progress.md` 末尾进展，防止第二大脑重复建议已排除路线。
+- **外部调研隔离**：联网文献/网页调研结果核实后统一写入 `findings.md`，**严禁将外部网页原始内容直接写入 `task_plan.md`**。
 - **衔接动作**：`scout` 返回的技术事实核实后由你记入 `findings.md`；`dispatch`/`revise` 验收通过后由你同步更新 `progress.md` 与 `task_plan.md` 的阶段状态。
 
 ## 豆包桌面端 / 网页版（`handoff` 驱动）协同流程
