@@ -54,6 +54,7 @@ description: 主从契约式 AI 调度、验收与多阶段无人巡航台。当
      - 中短途巡航（预计 ≤1 小时）：运行 `cruise ... --async` 后紧接 `foreman.py wait <cruise_id> --timeout 3600`（配合 `yield_time_ms: 300000` 静默收卷汇报）；
      - 数小时通宵巡航（如多阶段 GPU 训练）：用 `Start-Process powershell -WindowStyle Minimized -WorkingDirectory "<项目目录>" -ArgumentList "-NoExit","-Command","python '<目录>/foreman.py' cruise . --lead codex --from-phase N --phase-timeout 240"` 拉起独立最小化守护窗口后立即结束当前聊天回合（聊天端 **0 Token**，任务栏窗口随时可点开看实时阶段进度）。
 3. **工兵故障自动转移**：通过 `profile set-default --fallbacks <备胎1,备胎2>` 配置替补链，主力工兵遇 402/403 余额不足或 429 限流时自动无缝切换。
+   - **联网调研分流（`researcher`）**：默认代码工兵（如 `ds-flash`）没有内置联网搜索工具；通过 `profile set-default --researcher <联网工兵>` 配置（当前为 `agy-helium`）。凡涉及文献调研、论文查找、GitHub 仓库调研或在线查文档的工单，一律加 `--to <联网工兵>` 派发。
 4. **第二大脑独立盲审（默认开启，可一句话关闭）**：
    - **默认开启**：未明确要求关闭时，`cruise` 自动启用异构第二大脑盲审（可通过 `profile set-default --consultant <主顾问> --consultant-fallbacks <备胎1,备胎2>` 配置替补链，如 `agy-carbon → agy-opus` 分别消耗 Antigravity 的 Gemini 池与独立 Claude 池；未指定则自动跨家族挑选）。在**起飞前计划定稿、前两轮自愈未收敛（最后一轮前破局）、阶段阻断停机前、最终总回归失败** 节点自动只喂客观事实（不喂原辩护思路）做盲审诊断，并注入下一轮总控会话。
    - **额度耗尽降级策略**：第一顾问遇到额度耗尽/限流/超时时自动切到替补顾问；全部候选不可用时打印告警并安全降级为单主脑继续主流程，**绝不中断 `cruise` 主任务**。

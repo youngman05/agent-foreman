@@ -1702,9 +1702,11 @@ if __name__ == "__main__":
             lead_name="lead-astra",
             specs_dir=self.temp_root,
             last_note="",
+            researcher_name="agy-helium",
         )
         self.assertIn("自动闭环自愈纪律（第 1/3 轮）", phase_p)
         self.assertIn("[PHASE BLOCKED]", phase_p)
+        self.assertIn("--to agy-helium", phase_p)
 
         self.init_git_repo()
         server = _MockLLMServer()

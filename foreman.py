@@ -2474,13 +2474,14 @@ def cmd_profile(args: list[str]) -> None:
         me = detect_host_agent(cfg)
         fb_list = cfg["defaults"].get("fallbacks") or []
         fb_disp = ",".join(fb_list) if fb_list else "未设"
+        res_disp = cfg["defaults"].get("researcher") or "未设"
         cons_disp = cfg["defaults"].get("consultant") or "自动(跨家族)"
         cfb_list = cfg["defaults"].get("consultant_fallbacks") or []
         cfb_disp = f" -> {','.join(cfb_list)}" if cfb_list else ""
         print(f"配置文件: {config_path()}")
         print(
             f"默认安排: scout={cfg['defaults'].get('scout') or '未设'}, "
-            f"worker={cfg['defaults'].get('worker') or '未设'}, fallbacks={fb_disp}, "
+            f"worker={cfg['defaults'].get('worker') or '未设'}, researcher={res_disp}, fallbacks={fb_disp}, "
             f"consultant={cons_disp}{cfb_disp}\n"
         )
         for name, p in cfg["profiles"].items():
@@ -2583,10 +2584,10 @@ def cmd_profile(args: list[str]) -> None:
         return
 
     if sub == "set-default":
-        opts = pop_options(args, "--scout", "--worker", "--fallbacks", "--consultant", "--consultant-fallbacks")
+        opts = pop_options(args, "--scout", "--worker", "--researcher", "--fallbacks", "--consultant", "--consultant-fallbacks")
         if args or not opts:
             raise ForemanError(
-                "用法: profile set-default [--scout <成员>] [--worker <成员>] [--fallbacks w1,w2] "
+                "用法: profile set-default [--scout <成员>] [--worker <成员>] [--researcher <联网工兵|none>] [--fallbacks w1,w2] "
                 "[--consultant <顾问|none>] [--consultant-fallbacks c1,c2|none]",
                 1,
             )
@@ -2598,6 +2599,16 @@ def cmd_profile(args: list[str]) -> None:
                     if target not in cfg["profiles"]:
                         raise ForemanError(f"成员不存在: {target}", 1)
                     cfg["defaults"][role] = target
+            if "researcher" in opts:
+                raw_r = opts["researcher"].strip()
+                if not raw_r or raw_r.lower() in ("none", "clear", "-"):
+                    cfg["defaults"]["researcher"] = ""
+                else:
+                    if raw_r not in cfg["profiles"]:
+                        raise ForemanError(f"联网调研工兵成员不存在: {raw_r}", 1)
+                    if cfg["profiles"][raw_r].get("driver") == "handoff":
+                        raise ForemanError(f"剪贴板成员 `{raw_r}` 需要人工介入，不能设为自动联网调研工兵", 1)
+                    cfg["defaults"]["researcher"] = raw_r
             if "fallbacks" in opts:
                 raw = opts["fallbacks"].strip()
                 if not raw or raw.lower() in ("none", "clear", "-"):
@@ -2634,12 +2645,13 @@ def cmd_profile(args: list[str]) -> None:
                     cfg["defaults"]["consultant_fallbacks"] = list(dict.fromkeys(cf_names))
             save_config(cfg)
         fb_str = ",".join(cfg["defaults"].get("fallbacks") or []) or "未设"
+        res_str = cfg["defaults"].get("researcher") or "未设"
         cons_str = cfg["defaults"].get("consultant") or "自动(跨家族)"
         cfb_str = ",".join(cfg["defaults"].get("consultant_fallbacks") or [])
         cons_full = f"{cons_str} -> {cfb_str}" if cfb_str else cons_str
         print(
             f"默认配置已更新: scout={cfg['defaults'].get('scout')}, "
-            f"worker={cfg['defaults'].get('worker')}, fallbacks={fb_str}, consultant={cons_full}"
+            f"worker={cfg['defaults'].get('worker')}, researcher={res_str}, fallbacks={fb_str}, consultant={cons_full}"
         )
         return
 
@@ -3984,9 +3996,15 @@ def build_cruise_phase_prompt(
     lead_name: str,
     specs_dir: str,
     last_note: str,
+    researcher_name: str = "",
 ) -> str:
     foreman_script = os.path.realpath(__file__)
     retry_banner = f"\n[上轮未完成重试提示 ({attempt_no}/{max_attempts})]: {last_note}\n" if last_note else ""
+    research_line = (
+        f"   - **联网调研分流（必看）**：遇到需要联网搜索的任务（文献调研、论文查找、GitHub 仓库调研、查阅最新文档），禁止派给无联网工具的默认代码工兵；必须显式加 `--to {researcher_name}` 派给专门联网工兵（如 `dispatch . <spec文件> --to {researcher_name} --me {lead_name} --async`），让它把调研报告写到 `Allow-Files` 指定的文档路径。\n"
+        if researcher_name
+        else ""
+    )
     return (
         f"你是无人值守巡航模式（1 Phase = 1 全新干净上下文会话）的中央总工程师（Foreman）。\n"
         f"当前工作区: {work_dir}\n"
@@ -4001,6 +4019,7 @@ def build_cruise_phase_prompt(
         "   - ≤30 行、≤2 个文件的极小改动可由你直接修改并跑测试；\n"
         f"   - 其余编码与单测任务必须写明包含 `Allow-Files` / `Forbid-Files` / `Verify-Cmd` 的高密度 Spec 到 `{specs_dir}`，调用 `dispatch . <spec文件> --me {lead_name} --async`（若工作区已有未提交改动则加 `--worktree`，验收后运行 `worktree accept <id>`）后台派给便宜工兵，再用 `wait <task_id>` 静默阻塞收卷（禁止轮询日志）。\n"
         "   - 对工兵交卷报告执行零信任 Diff 审计；若有缺陷用 `revise <task_id> \"<指令>\" --async` + `wait` 打回（最多 2 次，超限由你亲自改完最后 10% 收尾）。\n"
+        + research_line
         + (f"4. 阶段完成前请确保验证通过（全局参考验证命令: `{verify_cmd}`）。\n" if verify_cmd else "4. 阶段完成前请确保本阶段相关单元/集成测试真实跑通。\n")
         + f"   - **自动闭环自愈纪律（第 {attempt_no}/{max_attempts} 轮）**：若测试或实验未通过且根因可通过代码/参数/契约修复解决，禁止只写诊断报告就止损——必须由你定位根因、给出修改方案、派工兵改代码并执行最小复验；若本轮仍未过关且 `attempt_no < {max_attempts}`，将已尝试内容与下一轮排查方向追加进 `findings.md` / `progress.md`，保持 `**Status:** in_progress` 交给下一轮自动续修（第 {max_attempts} 轮前调度台会自动触发第二大脑盲审协助破局）。\n"
         + f"5. **状态落盘交棒（必做）**：\n"
@@ -4328,6 +4347,7 @@ def cmd_cruise(args: list[str]) -> None:
             lead_name=lead_name,
             specs_dir=specs_dir,
             last_note=last_notes.get(pnum, ""),
+            researcher_name=str((cfg.get("defaults") or {}).get("researcher") or ""),
         )
         p_res = execute_worker_turn(
             lead_name,
@@ -4566,7 +4586,7 @@ HELP_TEXT = f"""agent-foreman {VERSION} — 轻量主从契约式 AI 调度与�
   foreman.py profile add-api <name> --protocol <openai|anthropic> --base-url <URL> --model <M> [--api-key-env VAR] [--env-file F]
   foreman.py profile add-cli <name> --driver <acp|claude|codex|agy> [--model M] [--env-file F] -- <启动命令...>
   foreman.py profile add-handoff <name> [--label 描述]    添加桌面/网页端剪贴板桥接成员（如消费级豆包客户端）
-  foreman.py profile set-default [--scout S] [--worker W] [--fallbacks w1,w2] [--consultant C|none] [--consultant-fallbacks c1,c2|none]
+  foreman.py profile set-default [--scout S] [--worker W] [--researcher R|none] [--fallbacks w1,w2] [--consultant C|none] [--consultant-fallbacks c1,c2|none]
                                                           设置默认斥候、工兵、故障替补链与第二大脑盲审链
 
   foreman.py scout <dir> <问题或文件> [--to W] [--copy] [--async]
