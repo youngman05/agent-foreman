@@ -1544,6 +1544,123 @@ if __name__ == "__main__":
         finally:
             server.stop()
 
+    def test_19_agy_readonly_settings_and_denied_actions(self) -> None:
+        import io
+        import time
+        from unittest import mock
+
+        self.init_git_repo()
+        profile = {"driver": "agy", "cmd": ["agy-fake"], "model": "gemini-4-carbon-high"}
+        captured: dict[str, Any] = {}
+
+        def fake_ok_run(cmd_args: list[str], **kwargs: Any) -> tuple[int, str]:
+            captured["args"] = list(cmd_args)
+            idx = cmd_args.index("--settings")
+            settings_path = cmd_args[idx + 1]
+            captured["settings_path"] = settings_path
+            with open(settings_path, encoding="utf-8") as sf:
+                captured["settings"] = json.load(sf)
+            return (
+                0,
+                json.dumps(
+                    {
+                        "conversation_id": "conv-ro-1",
+                        "response": "1. 假设错误\n2. 补丁无效\n3. 最小验证",
+                        "usage": {"input_tokens": 100, "output_tokens": 20, "cache_read_tokens": 40},
+                        "num_turns": 2,
+                    }
+                ),
+            )
+
+        with mock.patch.object(foreman, "run_subprocess", side_effect=fake_ok_run):
+            res = foreman.call_cli_driver(
+                profile,
+                model_override="gemini-4-carbon-high",
+                effort_override="",
+                work_dir=self.proj_dir,
+                prompt=foreman.build_blind_consult_prompt(
+                    work_dir=self.proj_dir,
+                    reason="test",
+                    facts="fact",
+                ),
+                writable=False,
+                resume_session=None,
+                log=io.StringIO(),
+                deadline=time.time() + 60,
+                is_lead=False,
+            )
+        self.assertIn("1. 假设错误", res["answer"])
+        self.assertIn("--disable-slash-commands", captured["args"])
+        self.assertNotIn("--mode", captured["args"])
+        self.assertEqual(
+            captured["settings"],
+            {
+                "permissions": {
+                    "allow": ["read_file(*)"],
+                    "deny": ["write_file(*)", "edit_file(*)", "command(*)"],
+                }
+            },
+        )
+        self.assertFalse(os.path.exists(captured["settings_path"]))
+
+        # Writable/lead mode still uses --dangerously-skip-permissions without readonly --settings.
+        writable_args: list[str] = []
+
+        def fake_writable_run(cmd_args: list[str], **kwargs: Any) -> tuple[int, str]:
+            writable_args.extend(cmd_args)
+            return 0, json.dumps({"conversation_id": "conv-rw-1", "response": "ok"})
+
+        with mock.patch.object(foreman, "run_subprocess", side_effect=fake_writable_run):
+            foreman.call_cli_driver(
+                profile,
+                model_override="gemini-4-carbon-high",
+                effort_override="",
+                work_dir=self.proj_dir,
+                prompt="edit",
+                writable=True,
+                resume_session=None,
+                log=io.StringIO(),
+                deadline=time.time() + 60,
+                is_lead=False,
+            )
+        self.assertIn("--dangerously-skip-permissions", writable_args)
+        self.assertNotIn("--settings", writable_args)
+
+        # A preamble string with non-empty denied_actions must fail so fallback chain activates.
+        def fake_denied_run(cmd_args: list[str], **kwargs: Any) -> tuple[int, str]:
+            return (
+                0,
+                json.dumps(
+                    {
+                        "conversation_id": "conv-ro-2",
+                        "response": "好的，111。我先只读查看本阶段改动与诊断产物，再给出盲审结论。",
+                        "denied_actions": [{"action": "command", "display_name": "Bash"}],
+                    }
+                ),
+            )
+
+        with mock.patch.object(foreman, "run_subprocess", side_effect=fake_denied_run):
+            with self.assertRaises(foreman.ForemanError) as ctx:
+                foreman.call_cli_driver(
+                    {"driver": "agy", "cmd": ["agy-fake"], "model": "claude-opus-5-5-high"},
+                    model_override="claude-opus-5-5-high",
+                    effort_override="",
+                    work_dir=self.proj_dir,
+                    prompt="review",
+                    writable=False,
+                    resume_session=None,
+                    log=io.StringIO(),
+                    deadline=time.time() + 60,
+                    is_lead=False,
+                )
+        self.assertIn("denied_actions", str(ctx.exception))
+
+        # Prompt explicitly forbids skill loads, shell commands, and preamble chatter.
+        bp = foreman.build_blind_consult_prompt(work_dir=self.proj_dir, reason="r", facts="f")
+        self.assertIn("planning-with-files", bp)
+        self.assertIn("read_file", bp)
+        self.assertIn("禁止开场白", bp)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1821,19 +1821,33 @@ def call_cli_driver(
 
     if driver == "agy":
         cli_prompt, tmp_prompt = _prepare_safe_cli_arg(prompt, profile["cmd"])
+        tmp_settings: Optional[str] = None
         try:
-            perm_args = (
-                ["--dangerously-skip-permissions", "--disable-slash-commands"]
-                if (writable or is_lead)
-                else ["--mode", "plan"]
-            )
+            if writable or is_lead:
+                perm_args = ["--dangerously-skip-permissions", "--disable-slash-commands"]
+            else:
+                # Headless read-only mode: disable /plan expansion (prevents implementation_plan.md writes)
+                # and enforce strict read-only permissions via session-only --settings so read_file calls
+                # never auto-deny and cancel sibling reads while writes/commands stay hard-blocked.
+                fd, tmp_settings = tempfile.mkstemp(prefix="foreman-agy-ro-", suffix=".json")
+                with os.fdopen(fd, "w", encoding="utf-8") as sf:
+                    json.dump(
+                        {
+                            "permissions": {
+                                "allow": ["read_file(*)"],
+                                "deny": ["write_file(*)", "edit_file(*)", "command(*)"],
+                            }
+                        },
+                        sf,
+                    )
+                perm_args = ["--disable-slash-commands", "--settings", tmp_settings]
             args = list(profile["cmd"]) + [
                 "-p",
                 cli_prompt,
                 "--output-format",
                 "json",
                 "--print-timeout",
-                f"{max(1, int(timeout_sec / 60))}m",
+                f"{max(1, (int(timeout_sec) + 59) // 60)}m",
                 *perm_args,
             ]
             if tmp_prompt:
@@ -1848,8 +1862,16 @@ def call_cli_driver(
                 args += ["--conversation", resume_session]
             _, stdout = run_subprocess(args, cwd=work_dir, env=env, stdin_data=None, stderr_file=log, timeout_sec=timeout_sec + 30)
             data = _extract_last_json(stdout)
-            if not data or not str(data.get("response") or "").strip():
-                raise ForemanError(f"Antigravity CLI 未返回有效结果: {str(data.get('error') if data else stdout)[:400]}", 2)
+            resp = str(data.get("response") or "").strip() if data else ""
+            denied = (data.get("denied_actions") or []) if data else []
+            if not data or not resp:
+                denied_note = f", denied_actions={denied}" if denied else ""
+                raise ForemanError(f"Antigravity CLI 未返回有效结果: {str(data.get('error') if data else stdout)[:400]}{denied_note}", 2)
+            if denied and not (writable or is_lead):
+                raise ForemanError(
+                    f"Antigravity CLI 只读会话触发未授权动作被中止 (denied_actions={denied}): {resp[:200]}",
+                    2,
+                )
             u = data.get("usage") or {}
             return {
                 "answer": str(data["response"]),
@@ -1865,6 +1887,9 @@ def call_cli_driver(
             if tmp_prompt:
                 with contextlib.suppress(OSError):
                     os.remove(tmp_prompt)
+            if tmp_settings:
+                with contextlib.suppress(OSError):
+                    os.remove(tmp_settings)
 
     raise ForemanError(f"不支持的 CLI 驱动类型: {driver}", 1)
 
@@ -3610,7 +3635,10 @@ def build_blind_consult_prompt(*, work_dir: str, reason: str, facts: str) -> str
         f"工作区: {work_dir}\n"
         f"触发原因: {reason}\n\n"
         "严格纪律：\n"
-        "- **只读诊断**：严禁修改、新建或删除任何文件，严禁执行提交或破坏性命令。\n"
+        "- **只读诊断**：严禁修改、新建或删除任何文件（含计划文档），严禁执行 shell/命令工具或提交命令。\n"
+        "- **跳过外围流程**：不要加载任何 skill（如 `planning-with-files`）或检查记忆文件，直接基于下方客观事实做架构盲审；如需核对工作区代码，仅使用 `read_file`。\n"
+        "- **控制取证深度**：优先直接基于下方客观事实判断；确需核对代码时，最多只读取最关键的 2～4 个文件，不要地毯式通读仓库。\n"
+        "- **禁止开场白**：调用工具前不要输出“好的，我先查看……”等过程性文字，最终只输出三点盲审结论。\n"
         "- **独立质疑**：你故意没有拿到前任大脑的自我辩护思路。请完全基于下方客观事实判断，如果第一步假设或阶段设计就错了，请直接指出，不要客气附和。\n\n"
         f"=== 客观事实 ===\n{facts.strip()}\n================\n\n"
         "请用简洁中文（≤ 600 字）严格按以下三点输出：\n"
@@ -4242,7 +4270,7 @@ def cmd_cruise(args: list[str]) -> None:
                     if os.path.isfile(prog_path):
                         with open(prog_path, encoding="utf-8", errors="replace") as prf:
                             prog_tail = "\n".join(prf.read().splitlines()[-25:])
-                    repo_facts = _collect_blind_repo_facts(work_dir, include_diff=False)
+                    repo_facts = _collect_blind_repo_facts(work_dir, include_diff=True)
                     facts = (
                         f"阶段要求（{target['header']}）：\n{target.get('body', '')}\n\n"
                         f"客观现状：经过第 {attempts[pnum]} 次独立总控会话后，阶段状态仍为 `{cur_status}`。\n\n"
@@ -4278,7 +4306,7 @@ def cmd_cruise(args: list[str]) -> None:
                 v_note = f"阶段外部独立验证 `{verify_cmd}` 失败:\n{v_each['summary']}"
                 if attempts[pnum] <= max_retries and consultant_chain and pnum not in consulted_phases:
                     consulted_phases.add(pnum)
-                    repo_facts = _collect_blind_repo_facts(work_dir, include_diff=False)
+                    repo_facts = _collect_blind_repo_facts(work_dir, include_diff=True)
                     c_res = run_blind_consult_chain(
                         consultant_chain,
                         work_dir=work_dir,
@@ -4330,7 +4358,7 @@ def cmd_cruise(args: list[str]) -> None:
                     reason="最终回归验证失败盲审",
                     facts=(
                         f"失败命令: `{verify_cmd}`\n报错摘要:\n{final_verify.get('summary', '')}\n\n"
-                        + _collect_blind_repo_facts(work_dir, include_diff=False)
+                        + _collect_blind_repo_facts(work_dir, include_diff=True)
                     ),
                     task_id=cruise_id,
                     specs_dir=specs_dir,
