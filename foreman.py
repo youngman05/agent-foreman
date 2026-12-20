@@ -1727,6 +1727,40 @@ def _prepare_safe_cli_arg(prompt: str, cmd: list[str]) -> tuple[str, Optional[st
     return f"完整任务契约已写入文件 {path} ，请先完整读取该文件并严格按其要求执行。", path
 
 
+def _parse_codex_jsonl_events(stdout_text: str) -> tuple[str, str, dict[str, int]]:
+    """Parse `codex exec --json` JSONL events into (session_id, last_agent_message, usage)."""
+    session_id = ""
+    last_message = ""
+    usage = {"prompt_tokens": 0, "completion_tokens": 0, "cached_tokens": 0, "tool_calls": 0}
+    non_tool_item_types = {"", "agent_message", "reasoning", "error", "todo_list"}
+    for line in (stdout_text or "").splitlines():
+        s = line.strip()
+        if not s.startswith("{"):
+            continue
+        try:
+            evt = json.loads(s)
+        except ValueError:
+            continue
+        if not isinstance(evt, dict):
+            continue
+        etype = str(evt.get("type") or "")
+        if etype == "thread.started" and evt.get("thread_id"):
+            session_id = str(evt["thread_id"])
+        elif etype == "item.completed":
+            item = evt.get("item") if isinstance(evt.get("item"), dict) else {}
+            itype = str(item.get("type") or "")
+            if itype == "agent_message" and item.get("text"):
+                last_message = str(item["text"])
+            elif itype not in non_tool_item_types:
+                usage["tool_calls"] += 1
+        elif etype == "turn.completed":
+            u = evt.get("usage") if isinstance(evt.get("usage"), dict) else {}
+            usage["prompt_tokens"] += int(u.get("input_tokens") or 0)
+            usage["completion_tokens"] += int(u.get("output_tokens") or 0)
+            usage["cached_tokens"] += int(u.get("cached_input_tokens") or u.get("cached_tokens") or 0)
+    return session_id, last_message, usage
+
+
 def call_cli_driver(
     profile: dict[str, Any],
     *,
@@ -1787,7 +1821,7 @@ def call_cli_driver(
                 list(profile["cmd"])
                 + ["exec"]
                 + (["resume"] if resume_session else [])
-                + ["--skip-git-repo-check", *codex_sandbox]
+                + ["--skip-git-repo-check", "--json", *codex_sandbox]
             )
             if model:
                 args += ["-c", f"model={json.dumps(model)}"]
@@ -1795,15 +1829,16 @@ def call_cli_driver(
                 args += ["-c", f"model_reasoning_effort={json.dumps(effort)}"]
             args += ["-o", out_file] + ([resume_session] if resume_session else []) + ["-"]
             rc, stdout = run_subprocess(args, cwd=work_dir, env=env, stdin_data=prompt, stderr_file=log, timeout_sec=timeout_sec)
+            json_sid, json_last_msg, json_usage = _parse_codex_jsonl_events(stdout)
             ans = ""
             if os.path.exists(out_file):
                 with open(out_file, encoding="utf-8", errors="replace") as f:
                     ans = f.read()
-            answer = ans if ans.strip() else stdout
-            if (rc != 0 and not ans.strip()) or not answer.strip():
+            answer = ans if ans.strip() else (json_last_msg if json_last_msg.strip() else stdout)
+            if (rc != 0 and not ans.strip() and not json_last_msg.strip()) or not answer.strip():
                 raise ForemanError(f"Codex CLI 调用失败 (exit {rc}): {stdout.strip()[-400:]}", 2)
             log.flush()
-            sid = resume_session or ""
+            sid = resume_session or json_sid
             if not sid and hasattr(log, "name") and os.path.exists(log.name):
                 with open(log.name, encoding="utf-8", errors="replace") as lf:
                     lf.seek(start_pos)
@@ -1813,7 +1848,7 @@ def call_cli_driver(
             return {
                 "answer": answer,
                 "session_id": sid,
-                "usage": {"prompt_tokens": 0, "completion_tokens": 0, "cached_tokens": 0, "tool_calls": 0},
+                "usage": json_usage,
             }
         finally:
             with contextlib.suppress(OSError):

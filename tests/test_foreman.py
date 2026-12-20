@@ -1898,6 +1898,88 @@ if __name__ == "__main__":
         finally:
             server.stop()
 
+    def test_21_codex_jsonl_usage_tracking(self) -> None:
+        import io
+        import time
+        from unittest import mock
+
+        self.init_git_repo()
+        sample_jsonl = "\n".join(
+            [
+                json.dumps({"type": "thread.started", "thread_id": "thread-abc-123"}),
+                json.dumps({"type": "item.completed", "item": {"id": "i0", "type": "error", "message": "warn"}}),
+                json.dumps({"type": "item.completed", "item": {"id": "i1", "type": "command_execution", "command": "pytest"}}),
+                json.dumps({"type": "item.completed", "item": {"id": "i2", "type": "file_change"}}),
+                json.dumps({"type": "item.completed", "item": {"id": "i3", "type": "reasoning", "text": "thinking"}}),
+                json.dumps({"type": "item.completed", "item": {"id": "i4", "type": "agent_message", "text": "DONE_FROM_JSON"}}),
+                json.dumps(
+                    {
+                        "type": "turn.completed",
+                        "usage": {
+                            "input_tokens": 25817,
+                            "cached_input_tokens": 3712,
+                            "cache_write_input_tokens": 0,
+                            "output_tokens": 52,
+                        },
+                    }
+                ),
+                json.dumps(
+                    {
+                        "type": "turn.completed",
+                        "usage": {
+                            "input_tokens": 4000,
+                            "cached_input_tokens": 1000,
+                            "output_tokens": 18,
+                        },
+                    }
+                ),
+            ]
+        )
+        sid, msg, usage = foreman._parse_codex_jsonl_events(sample_jsonl)
+        self.assertEqual(sid, "thread-abc-123")
+        self.assertEqual(msg, "DONE_FROM_JSON")
+        self.assertEqual(
+            usage,
+            {"prompt_tokens": 29817, "completion_tokens": 70, "cached_tokens": 4712, "tool_calls": 2},
+        )
+
+        # Non-JSON output degrades cleanly to zeros without raising
+        sid2, msg2, usage2 = foreman._parse_codex_jsonl_events("plain text output")
+        self.assertEqual(sid2, "")
+        self.assertEqual(msg2, "")
+        self.assertEqual(
+            usage2,
+            {"prompt_tokens": 0, "completion_tokens": 0, "cached_tokens": 0, "tool_calls": 0},
+        )
+
+        # call_cli_driver passes --json and propagates parsed usage + thread_id
+        captured_args: list[str] = []
+
+        def fake_codex(cmd_args: list[str], **kwargs: Any) -> tuple[int, str]:
+            captured_args.extend(cmd_args)
+            return 0, sample_jsonl
+
+        with mock.patch.object(foreman, "run_subprocess", side_effect=fake_codex):
+            res = foreman.call_cli_driver(
+                {"driver": "codex", "cmd": ["codex"], "model": "gpt-6.3-astra"},
+                model_override="gpt-6.3-astra",
+                effort_override="",
+                work_dir=self.proj_dir,
+                prompt="hi",
+                writable=True,
+                resume_session=None,
+                log=io.StringIO(),
+                deadline=time.time() + 60,
+                is_lead=True,
+            )
+        self.assertIn("--json", captured_args)
+        self.assertEqual(res["session_id"], "thread-abc-123")
+        self.assertEqual(res["answer"], "DONE_FROM_JSON")
+        self.assertEqual(
+            res["usage"],
+            {"prompt_tokens": 29817, "completion_tokens": 70, "cached_tokens": 4712, "tool_calls": 2},
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
