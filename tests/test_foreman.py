@@ -1980,6 +1980,87 @@ if __name__ == "__main__":
             {"prompt_tokens": 29817, "completion_tokens": 70, "cached_tokens": 4712, "tool_calls": 2},
         )
 
+    def test_22_http_post_transient_retry_and_disconnect_failover(self) -> None:
+        import http.client
+        import io
+        import urllib.error
+        from unittest import mock
+
+        class _FakeResp:
+            def __init__(self, payload: dict[str, Any]) -> None:
+                self._raw = json.dumps(payload).encode("utf-8")
+
+            def read(self) -> bytes:
+                return self._raw
+
+            def __enter__(self) -> "_FakeResp":
+                return self
+
+            def __exit__(self, *args: Any) -> None:
+                return None
+
+        # 1) RemoteDisconnected once -> retries and succeeds transparently
+        calls = {"n": 0}
+
+        def flaky_once(req: Any, timeout: float = 0) -> _FakeResp:
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise http.client.RemoteDisconnected("Remote end closed connection without response")
+            return _FakeResp({"ok": True})
+
+        with mock.patch.object(foreman.urllib.request, "urlopen", side_effect=flaky_once), mock.patch.object(
+            foreman.time, "sleep"
+        ) as m_sleep:
+            out = foreman._http_post_json("https://example.invalid/v1/chat", {}, {"a": 1}, 60.0)
+        self.assertEqual(out, {"ok": True})
+        self.assertEqual(calls["n"], 2)
+        m_sleep.assert_called_once()
+
+        # 2) Persistent RemoteDisconnected -> exhausts retries and raises failover-eligible ForemanError
+        calls["n"] = 0
+
+        def always_drop(req: Any, timeout: float = 0) -> Any:
+            calls["n"] += 1
+            raise http.client.RemoteDisconnected("dropped")
+
+        with mock.patch.object(foreman.urllib.request, "urlopen", side_effect=always_drop), mock.patch.object(
+            foreman.time, "sleep"
+        ):
+            with self.assertRaises(foreman.ForemanError) as ctx:
+                foreman._http_post_json("https://example.invalid/v1/chat", {}, {"a": 1}, 60.0, max_retries=2)
+        self.assertEqual(calls["n"], 3)
+        self.assertTrue(foreman.FAILOVER_ERROR_RE.search(str(ctx.exception)))
+
+        # 3) Transient HTTP 502 retries and succeeds; non-transient HTTP 402 fails immediately
+        calls["n"] = 0
+
+        def err_502_then_ok(req: Any, timeout: float = 0) -> Any:
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise urllib.error.HTTPError(req.full_url, 502, "Bad Gateway", hdrs={}, fp=io.BytesIO(b"bad gw"))  # type: ignore[arg-type]
+            return _FakeResp({"recovered": True})
+
+        with mock.patch.object(foreman.urllib.request, "urlopen", side_effect=err_502_then_ok), mock.patch.object(
+            foreman.time, "sleep"
+        ):
+            out2 = foreman._http_post_json("https://example.invalid/v1/chat", {}, {"a": 1}, 60.0)
+        self.assertEqual(out2, {"recovered": True})
+        self.assertEqual(calls["n"], 2)
+
+        calls["n"] = 0
+
+        def err_402(req: Any, timeout: float = 0) -> Any:
+            calls["n"] += 1
+            raise urllib.error.HTTPError(req.full_url, 402, "Payment Required", hdrs={}, fp=io.BytesIO(b"quota"))  # type: ignore[arg-type]
+
+        with mock.patch.object(foreman.urllib.request, "urlopen", side_effect=err_402), mock.patch.object(
+            foreman.time, "sleep"
+        ) as m_sleep2:
+            with self.assertRaises(foreman.ForemanError):
+                foreman._http_post_json("https://example.invalid/v1/chat", {}, {"a": 1}, 60.0)
+        self.assertEqual(calls["n"], 1)
+        m_sleep2.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

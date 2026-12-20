@@ -20,6 +20,7 @@ import errno
 import fnmatch
 import glob
 import hashlib
+import http.client
 import json
 import os
 import queue
@@ -1309,20 +1310,47 @@ def _execute_builtin_tool(
         return f"Error executing {name}: {err}"
 
 
-def _http_post_json(url: str, headers: dict[str, str], payload: dict[str, Any], timeout_sec: float) -> dict[str, Any]:
+def _http_post_json(
+    url: str,
+    headers: dict[str, str],
+    payload: dict[str, Any],
+    timeout_sec: float,
+    *,
+    max_retries: int = 2,
+) -> dict[str, Any]:
     body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-    req = urllib.request.Request(url, data=body, headers=headers, method="POST")
-    try:
-        with urllib.request.urlopen(req, timeout=max(5.0, min(300.0, timeout_sec))) as resp:
-            raw = resp.read().decode("utf-8", errors="replace")
-            return json.loads(raw)
-    except urllib.error.HTTPError as err:
-        detail = err.read().decode("utf-8", errors="replace")[:500]
-        raise ForemanError(f"API 请求失败 (HTTP {err.code} @ {url}): {detail}", 2)
-    except urllib.error.URLError as err:
-        raise ForemanError(f"API 网络连接失败 ({url}): {err.reason}", 2)
-    except ValueError as err:
-        raise ForemanError(f"API 响应非合法 JSON ({url}): {err}", 2)
+    deadline = time.time() + max(5.0, float(timeout_sec))
+    transient_codes = {408, 500, 502, 503, 504}
+    backoffs = (2.0, 5.0)
+    last_err: Optional[ForemanError] = None
+    for attempt in range(max_retries + 1):
+        remaining = max(5.0, min(300.0, deadline - time.time()))
+        req = urllib.request.Request(url, data=body, headers=headers, method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=remaining) as resp:
+                raw = resp.read().decode("utf-8", errors="replace")
+                return json.loads(raw)
+        except urllib.error.HTTPError as err:
+            detail = err.read().decode("utf-8", errors="replace")[:500]
+            last_err = ForemanError(f"API 请求失败 (HTTP {err.code} @ {url}): {detail}", 2)
+            if err.code not in transient_codes or attempt >= max_retries:
+                raise last_err
+        except (urllib.error.URLError, http.client.HTTPException, ConnectionError, TimeoutError, OSError) as err:
+            reason = getattr(err, "reason", None) or err
+            last_err = ForemanError(
+                f"API 网络连接失败 ({url}): {type(err).__name__}: {reason}",
+                2,
+            )
+            if attempt >= max_retries:
+                raise last_err
+        except ValueError as err:
+            raise ForemanError(f"API 响应非合法 JSON ({url}): {err}", 2)
+        wait_s = backoffs[min(attempt, len(backoffs) - 1)]
+        if deadline - time.time() <= wait_s + 2.0:
+            raise last_err
+        time.sleep(wait_s)
+    assert last_err is not None
+    raise last_err
 
 
 def call_api_driver(
