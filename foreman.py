@@ -4170,7 +4170,37 @@ def select_lead_foreman(cfg: dict[str, Any], explicit_lead: Optional[str]) -> tu
     raise ForemanError("没有可用于 cruise 无人巡航的自动总控成员，请先配置 codex / claude / api 成员", 4)
 
 
-def _git_auto_commit_phase(work_dir: str, message: str) -> Optional[str]:
+_MOJIBAKE_QMARK_RE = re.compile(r"\?{3,}")
+
+
+def _find_staged_mojibake_lines(git_base: list[str]) -> list[tuple[str, str]]:
+    """Detect likely PowerShell ASCII-pipe '?' corruption in staged Markdown diffs."""
+    diff = subprocess.run(
+        git_base + ["diff", "--cached", "-U0", "--", "*.md"],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    if diff.returncode != 0 or not diff.stdout:
+        return []
+    hits: list[tuple[str, str]] = []
+    current_file = ""
+    for line in diff.stdout.splitlines():
+        if line.startswith("+++ b/"):
+            current_file = line[6:]
+            continue
+        if line.startswith("+++ "):
+            continue
+        if not line.startswith("+"):
+            continue
+        content = line[1:]
+        if _MOJIBAKE_QMARK_RE.search(content):
+            hits.append((current_file, content.strip()[:120]))
+    return hits
+
+
+def _git_auto_commit_phase(work_dir: str, message: str, *, strict_encoding: bool = False) -> Optional[str]:
     git_base = ["git", "-C", work_dir]
     rev = subprocess.run(git_base + ["rev-parse", "--is-inside-work-tree"], capture_output=True, text=True)
     if rev.returncode != 0:
@@ -4181,6 +4211,15 @@ def _git_auto_commit_phase(work_dir: str, message: str) -> Optional[str]:
     diff_cached = subprocess.run(git_base + ["diff", "--cached", "--quiet"], capture_output=True)
     if diff_cached.returncode == 0:
         return None
+    bad_lines = _find_staged_mojibake_lines(git_base)
+    if bad_lines:
+        info_log(f"[警告] 检测到暂存 Markdown 中疑似 PowerShell ASCII 管道导致的 `???` 编码损坏（共 {len(bad_lines)} 行）：")
+        for fp, sample in bad_lines[:5]:
+            info_log(f"  - {fp}: {sample}")
+        if strict_encoding:
+            subprocess.run(git_base + ["reset", "-q"], capture_output=True)
+            info_log("[警告] 已拦截并撤回本次暂存提交，请修复乱码行（勿用 PowerShell 5.1 管道传中文）后再提交。")
+            return None
     email_chk = subprocess.run(git_base + ["config", "user.email"], capture_output=True, text=True)
     commit_cmd = list(git_base)
     if not (email_chk.stdout or "").strip():
@@ -4254,6 +4293,7 @@ def build_cruise_phase_prompt(
         + research_line
         + (f"4. 阶段完成前请确保验证通过（全局参考验证命令: `{verify_cmd}`）。\n" if verify_cmd else "4. 阶段完成前请确保本阶段相关单元/集成测试真实跑通。\n")
         + f"   - **自动闭环自愈纪律（第 {attempt_no}/{max_attempts} 轮）**：若测试或实验未通过且根因可通过代码/参数/契约修复解决，禁止只写诊断报告就止损——必须由你定位根因、给出修改方案、派工兵改代码并执行最小复验；若本轮仍未过关且 `attempt_no < {max_attempts}`，将已尝试内容与下一轮排查方向追加进 `findings.md` / `progress.md`，保持 `**Status:** in_progress` 交给下一轮自动续修（第 {max_attempts} 轮前调度台会自动触发第二大脑盲审协助破局）。\n"
+        + f"   - **Windows 中文编码防坑（必看）**：严禁在 PowerShell 5.1 中用管道向 `python -` 传递中文（如 `@'中文'@ | python -`），默认 `$OutputEncoding` 为 ASCII 会把中文静默替换为 `???`（`PYTHONUTF8=1` 也拦不住）。写含中文的 `.md` 文件必须直接写 UTF-8 文件，或先设 `$OutputEncoding = [System.Text.UTF8Encoding]::new($false)`。\n"
         + f"5. **状态落盘交棒（必做）**：\n"
         + f"   - 仅当工程交付完成 **且** 本阶段验收门禁真正通过（或明确无门禁 `Gate: na`）时，才允许将 `{target_phase['header']}` 的 `**Status:**` 改为 `complete`、`**Gate:**` 改为 `pass`（或 `na`），同步追加 `findings.md` 与 `progress.md`，输出 `[PHASE COMPLETE]` 结束会话。\n"
         + f"   - 只有当连续 {max_attempts} 轮自愈闭环仍未通过，或确认遇到代码无法解决的硬阻塞（如硬件/几何死锁、外部环境不可用、授权复验配额彻底耗尽）时，才允许将 `**Status:**` 改为 `blocked`、`**Gate:**` 改为 `fail`（或 `blocked`），并在 `findings.md` 写清根因证据、最小解锁动作与所需条件，输出 `[PHASE BLOCKED]` 结束会话（严禁伪装成 `complete`）。\n"
@@ -4691,7 +4731,7 @@ def cmd_cruise(args: list[str]) -> None:
 
         phase_dur = time.time() - phase_started
         if "no_commit" not in switched:
-            if sha := _git_auto_commit_phase(work_dir, f"chore(cruise): complete {target['header']}"):
+            if sha := _git_auto_commit_phase(work_dir, f"chore(cruise): complete {target['header']}", strict_encoding=True):
                 commits.append(f"{sha} ({target['header']})")
                 info_log(f"已完成并存档：{target['header']}（用时 {_format_duration(phase_dur)}，提交 {sha}）")
             else:
