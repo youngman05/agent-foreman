@@ -3488,10 +3488,174 @@ def _stream_supports_unicode(stream: TextIO) -> bool:
     if "utf" in enc:
         return True
     try:
-        "╭│╰─█░✓".encode(enc or "ascii")
+        "╭│╰─█░✓╗╔═║╚╝".encode(enc or "ascii")
         return True
     except (LookupError, UnicodeEncodeError):
         return False
+
+
+BANNER_LOGO_SHADOW: tuple[str, ...] = (
+    "███████╗ ██████╗ ██████╗ ███████╗███╗   ███╗ █████╗ ███╗   ██╗",
+    "██╔════╝██╔═══██╗██╔══██╗██╔════╝████╗ ████║██╔══██╗████╗  ██║",
+    "█████╗  ██║   ██║██████╔╝█████╗  ██╔████╔██║███████║██╔██╗ ██║",
+    "██╔══╝  ██║   ██║██╔══██╗██╔══╝  ██║╚██╔╝██║██╔══██║██║╚██╗██║",
+    "██║     ╚██████╔╝██║  ██║███████╗██║ ╚═╝ ██║██║  ██║██║ ╚████║",
+    "╚═╝      ╚═════╝ ╚═╝  ╚═╝╚══════╝╚═╝     ╚═╝╚═╝  ╚═╝╚═╝  ╚═══╝",
+)
+
+BANNER_LOGO_ASCII: tuple[str, ...] = (
+    " ___ ___  ___  ___  __  __   _   _  _ ",
+    "| __/ _ \\| _ \\| __||  \\/  | /_\\ | \\| |",
+    "| _| (_) |   /| _| | |\\/| |/ _ \\| .` |",
+    "|_| \\___/|_|_\\|___||_|  |_/_/ \\_\\_|\\_|",
+)
+
+BANNER_THEMES: dict[str, dict[str, Any]] = {
+    "forge": {
+        "stops": ((255, 204, 96), (242, 128, 56), (200, 74, 62)),
+        "accent": (255, 180, 84),
+        "muted": (148, 144, 138),
+        "bg_pill": (196, 98, 42),
+    },
+    "cyber": {
+        "stops": ((82, 214, 255), (104, 152, 255), (178, 114, 255)),
+        "accent": (116, 202, 255),
+        "muted": (146, 154, 168),
+        "bg_pill": (68, 120, 216),
+    },
+    "emerald": {
+        "stops": ((124, 244, 182), (62, 204, 176), (56, 146, 208)),
+        "accent": (102, 232, 180),
+        "muted": (140, 156, 150),
+        "bg_pill": (40, 148, 118),
+    },
+}
+
+
+def _enable_windows_vt(stream: TextIO) -> bool:
+    if os.name != "nt":
+        return True
+    try:
+        import ctypes
+
+        std_id = -12 if stream is sys.stderr else -11
+        kernel32 = ctypes.windll.kernel32
+        handle = kernel32.GetStdHandle(std_id)
+        if handle in (0, -1):
+            return False
+        mode = ctypes.c_uint32()
+        if not kernel32.GetConsoleMode(handle, ctypes.byref(mode)):
+            return False
+        enable_vt = 0x0004
+        if mode.value & enable_vt:
+            return True
+        return bool(kernel32.SetConsoleMode(handle, mode.value | enable_vt))
+    except Exception:
+        return False
+
+
+def _stream_supports_truecolor(stream: TextIO) -> bool:
+    if os.environ.get("NO_COLOR"):
+        return False
+    override = os.environ.get("AGENT_FOREMAN_COLOR", "").strip()
+    if override == "0":
+        return False
+    if override == "1":
+        if os.name == "nt":
+            _enable_windows_vt(stream)
+        return True
+    if not hasattr(stream, "isatty") or not stream.isatty():
+        return False
+    if os.name == "nt":
+        return _enable_windows_vt(stream)
+    return os.environ.get("TERM", "") != "dumb"
+
+
+def _lerp_rgb_stops(stops: tuple[tuple[int, int, int], ...], t: float) -> tuple[int, int, int]:
+    clamped = max(0.0, min(1.0, t))
+    if len(stops) == 1:
+        return stops[0]
+    scaled = clamped * (len(stops) - 1)
+    idx = min(int(scaled), len(stops) - 2)
+    frac = scaled - idx
+    c1, c2 = stops[idx], stops[idx + 1]
+    return (
+        int(round(c1[0] + (c2[0] - c1[0]) * frac)),
+        int(round(c1[1] + (c2[1] - c1[1]) * frac)),
+        int(round(c1[2] + (c2[2] - c1[2]) * frac)),
+    )
+
+
+def format_startup_banner(
+    *,
+    theme: str = "",
+    use_color: bool = False,
+    unicode_ui: bool = True,
+    term_width: Optional[int] = None,
+    subtitle: str = "强脑总控 · 契约派单 · 零信任验收",
+) -> str:
+    theme_key = (theme or os.environ.get("AGENT_FOREMAN_THEME", "forge")).strip().lower()
+    palette = BANNER_THEMES.get(theme_key) or BANNER_THEMES["forge"]
+    stops: tuple[tuple[int, int, int], ...] = palette["stops"]
+    accent: tuple[int, int, int] = palette["accent"]
+    muted: tuple[int, int, int] = palette["muted"]
+    bg_pill: tuple[int, int, int] = palette["bg_pill"]
+
+    cols = term_width if term_width is not None else shutil.get_terminal_size(fallback=(84, 24)).columns
+    sub_text = subtitle if unicode_ui else "Architect-Worker AI Dispatch & Verification Console"
+    sep = "·" if unicode_ui else "|"
+
+    if cols < 62:
+        if use_color:
+            badge = f"\x1b[1;38;2;255;255;255;48;2;{bg_pill[0]};{bg_pill[1]};{bg_pill[2]}m FOREMAN \x1b[0m"
+            ver = f"\x1b[1;38;2;{accent[0]};{accent[1]};{accent[2]}mv{VERSION}\x1b[0m"
+            sub = f"\x1b[38;2;{muted[0]};{muted[1]};{muted[2]}m{sep} {sub_text}\x1b[0m"
+            return f"{badge} {ver} {sub}"
+        return f"[FOREMAN] v{VERSION} {sep} {sub_text}"
+
+    raw_logo = BANNER_LOGO_SHADOW if unicode_ui else BANNER_LOGO_ASCII
+    if use_color:
+        height = len(raw_logo)
+        width = max(len(ln) for ln in raw_logo)
+        logo_lines: list[str] = []
+        for r, ln in enumerate(raw_logo):
+            buf: list[str] = []
+            last_rgb: Optional[tuple[int, int, int]] = None
+            for c, ch in enumerate(ln):
+                if ch == " ":
+                    buf.append(" ")
+                    continue
+                t = (c / max(1, width - 1)) * 0.68 + (r / max(1, height - 1)) * 0.32
+                rgb = _lerp_rgb_stops(stops, t)
+                if rgb != last_rgb:
+                    buf.append(f"\x1b[38;2;{rgb[0]};{rgb[1]};{rgb[2]}m")
+                    last_rgb = rgb
+                buf.append(ch)
+            buf.append("\x1b[0m")
+            logo_lines.append("".join(buf))
+    else:
+        logo_lines = list(raw_logo)
+
+    tagline = f"  v{VERSION}  {sep}  {sub_text}"
+    rule = ("─" if unicode_ui else "-") * max(_display_width(ln) for ln in raw_logo)
+    if use_color:
+        muted_fg = f"\x1b[38;2;{muted[0]};{muted[1]};{muted[2]}m"
+        tagline = f"{muted_fg}{tagline}\x1b[0m"
+        rule = f"{muted_fg}{rule}\x1b[0m"
+    return "\n".join([*logo_lines, tagline, rule])
+
+
+def _maybe_print_startup_banner(stream: TextIO, *, only_tty: bool = False) -> None:
+    if os.environ.get("AGENT_FOREMAN_BANNER", "").strip() == "0":
+        return
+    is_tty = bool(hasattr(stream, "isatty") and stream.isatty())
+    if only_tty and not is_tty:
+        return
+    banner = format_startup_banner(
+        use_color=_stream_supports_truecolor(stream),
+        unicode_ui=_stream_supports_unicode(stream),
+    )
+    print(banner, file=stream, flush=True)
 
 
 def format_progress_bar(done: int, total: int, width: int = 20, *, unicode_ui: bool = True) -> str:
@@ -3639,6 +3803,7 @@ def cmd_status(args: list[str]) -> None:
         title=f"进度看板 · {os.path.basename(work_dir) or work_dir}",
         unicode_ui=_stream_supports_unicode(sys.stdout),
     )
+    _maybe_print_startup_banner(sys.stdout, only_tty=True)
     print(panel)
     if active_jobs:
         print(f"活跃后台任务 ({len(active_jobs)}):")
@@ -4429,6 +4594,7 @@ def cmd_cruise(args: list[str]) -> None:
 
     specs_dir = os.path.join(home_dir(), "specs", cruise_id)
     os.makedirs(specs_dir, exist_ok=True)
+    _maybe_print_startup_banner(sys.stderr, only_tty=False)
     started_all = time.time()
     lead_sessions = 0
     commits: list[str] = []

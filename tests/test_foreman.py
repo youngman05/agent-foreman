@@ -2173,6 +2173,54 @@ if __name__ == "__main__":
         self.assertIn("统一写入 `findings.md`", cp)
         self.assertIn("严禁将外部网页内容直接写入 `task_plan.md`", cp)
 
+    def test_startup_banner_formats_and_fallbacks(self) -> None:
+        # 1) Plain Unicode shadow banner: exact 62-col alignment, zero ANSI escapes
+        plain = foreman.format_startup_banner(use_color=False, unicode_ui=True, term_width=84)
+        plain_lines = plain.splitlines()
+        self.assertEqual(len(plain_lines), 8)  # 6 logo + tagline + rule
+        self.assertEqual([len(ln) for ln in plain_lines[:6]], [62] * 6)
+        self.assertEqual(len(plain_lines[-1]), 62)
+        self.assertNotIn("\x1b[", plain)
+        self.assertIn(f"v{foreman.VERSION}", plain_lines[6])
+
+        # 2) Truecolor gradient enabled
+        colored = foreman.format_startup_banner(theme="cyber", use_color=True, unicode_ui=True, term_width=84)
+        self.assertIn("\x1b[38;2;", colored)
+        self.assertEqual(len(colored.splitlines()), 8)
+
+        # 3) Unknown theme gracefully falls back to default forge palette
+        fallback = foreman.format_startup_banner(theme="unknown", use_color=True, unicode_ui=True, term_width=84)
+        forge = foreman.format_startup_banner(theme="forge", use_color=True, unicode_ui=True, term_width=84)
+        self.assertEqual(fallback, forge)
+
+        # 4) Pure ASCII fallback contains only ASCII bytes
+        ascii_plain = foreman.format_startup_banner(use_color=False, unicode_ui=False, term_width=84)
+        self.assertTrue(all(ord(ch) < 128 for ch in ascii_plain))
+
+        # 5) Narrow terminal degrades to single-line badge
+        narrow = foreman.format_startup_banner(use_color=False, unicode_ui=True, term_width=50)
+        self.assertEqual(len(narrow.splitlines()), 1)
+        self.assertTrue(narrow.startswith("[FOREMAN]"))
+
+        # 6) AGENT_FOREMAN_BANNER=0 suppresses output; NO_COLOR disables ANSI
+        import io
+        old_env = {k: os.environ.get(k) for k in ("AGENT_FOREMAN_BANNER", "NO_COLOR", "AGENT_FOREMAN_COLOR")}
+        try:
+            os.environ["AGENT_FOREMAN_BANNER"] = "0"
+            buf = io.StringIO()
+            foreman._maybe_print_startup_banner(buf, only_tty=False)
+            self.assertEqual(buf.getvalue(), "")
+
+            os.environ["NO_COLOR"] = "1"
+            os.environ["AGENT_FOREMAN_COLOR"] = "1"
+            self.assertFalse(foreman._stream_supports_truecolor(buf))
+        finally:
+            for k, v in old_env.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
 
 if __name__ == "__main__":
     unittest.main()

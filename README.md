@@ -20,6 +20,25 @@
 
 ---
 
+## 终端启动界面预览
+
+执行 `cruise` 或在交互终端中运行 `status` 时，顶部会先输出 6 行 `ANSI Shadow` 24-bit Truecolor 渐变启动 Logo，下方无缝衔接现有进度看板（非 TTY 管道自动剥离颜色、窄屏自动退化为单行徽标、非 UTF-8 终端自动退化为纯 ASCII）：
+
+<p align="center">
+  <img src="./assets/terminal-banner-preview.svg" alt="agent-foreman 终端启动 Logo 与巡航看板预览" width="618" />
+</p>
+
+支持通过环境变量按需定制：
+
+| 环境变量 | 说明 |
+| :--- | :--- |
+| `AGENT_FOREMAN_THEME` | 渐变配色主题：`forge`（默认锻炉琥珀）/ `cyber`（棱镜青紫）/ `emerald`（巡航翠绿） |
+| `AGENT_FOREMAN_BANNER=0` | 关闭顶部启动 Logo |
+| `AGENT_FOREMAN_COLOR=0\|1` | 强制关闭 / 开启 24-bit ANSI 颜色 |
+| `NO_COLOR=1` | 遵循通用标准禁用终端颜色 |
+
+---
+
 ## 💡 解决的核心痛点：为什么多模型分工能省下 70%+ 成本而不降质？
 
 1. **隔离 `O(N^2)` 试错滚雪球成本**：Coding Agent 单干时，“搜文件 -> 改代码 -> 跑单测报错 -> 读堆栈 -> 再改”动辄循环 15~25 步，前期的几万 Token 上下文会在每一步被重复计费发送。`agent-foreman` 将多步试错循环完全关在便宜工兵的独立会话里，总控主脑只付出 **1 次契约输出 + 1 次干净 Diff 审阅**。

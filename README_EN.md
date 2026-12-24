@@ -20,6 +20,25 @@ Unlike heavyweight multi-window desktop IDEs (e.g., Orca or T3 Code), `agent-for
 
 ---
 
+## Terminal Startup Preview
+
+When running `cruise` (or `status` in an interactive TTY), `agent-foreman` prints a 6-line `ANSI Shadow` truecolor gradient logo directly above the existing progress dashboard. Non-TTY pipes strip ANSI colors automatically, narrow terminals (`< 62` cols) fall back to a compact single-line badge, and non-UTF-8 consoles fall back to pure ASCII.
+
+<p align="center">
+  <img src="./assets/terminal-banner-preview.svg" alt="agent-foreman terminal startup logo and cruise dashboard preview" width="618" />
+</p>
+
+Customize via environment variables:
+
+| Variable | Description |
+| :--- | :--- |
+| `AGENT_FOREMAN_THEME` | Gradient theme: `forge` (default) / `cyber` / `emerald` |
+| `AGENT_FOREMAN_BANNER=0` | Disable the startup logo |
+| `AGENT_FOREMAN_COLOR=0\|1` | Force disable or enable 24-bit ANSI colors |
+| `NO_COLOR=1` | Standard opt-out to disable terminal colors |
+
+---
+
 ## 💡 Why Architect-Worker Dispatch Cuts Token Costs by 70%+ Without Losing Quality
 
 1. **Isolating `O(N^2)` Trial-and-Error Context Bloat**: When a frontier agent searches files, edits boilerplate, hits test failures, reads stack traces, and retries across 20 tool calls, tens of thousands of input tokens are re-billed on every turn. `agent-foreman` traps that entire trial-and-error loop inside the worker session; the Foreman only pays for **one concise Spec out + one clean Git Diff review in**.
